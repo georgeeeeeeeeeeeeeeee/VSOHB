@@ -1,0 +1,45 @@
+Nummer (*);X-Koordinate;Y-Koordinate;Latitude (geografische Breite);Longitude (geografische Länge);Funktion (**);Fundament (**);Schlüsselwert (**) Masttyp;Schlüsselwert (**) Bauweise;Schlüsselwert (**);gemessene Höhe [m];GOK;Höhe Leiterseil;Gesamthöhe [m]
+1;463367;5711276;51,551382;14,471651;Endmast;HS-Stahlrammpfähle;ABB Horizontalmast A/1/93 (JF);WA3/WE-4+2;5339;13,72;130;;143,72
+2;463543;5711206;51,550768;14,474189;Abspannmast;HS-aufgeteiltes Blockfundament;TGL 6926 Horizontalmast (vor 1963);WA+0;4668;19,48;130;;149,48
+3;463718;5711412;51,552627;14,476693;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+4;463893;5711618;51,554489;14,479203;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+5;464069;5711823;51,556351;14,481712;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+6;464238;5712021;51,558142;14,484128;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+7;464431;5712248;51,560193;14,486897;Abspannmast;HS-aufgeteiltes Blockfundament;TGL 6926 Horizontalmast (vor 1963);KWA+0;4644;19,48;133,33;17,19;152,81
+8;464724;5712247;51,560199;14,491119;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+6;4664;27,18;134,72;25,24;161,9
+9;465011;5712246;51,560206;14,495268;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+4;4661;25,18;136,82;23,24;162
+10;465312;5712244;51,560213;14,499609;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);KT+0;4640;20,72;138,47;19,24;159,19
+11;465612;5712243;51,560218;14,503932;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2+2;5302;25,18;140,61;23,24;165,79
+12;465912;5712242;51,560224;14,508262;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0+4;4651;25,18;142,94;21,33;168,12
+13;466218;5712240;51,56023;14,51267;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;139,02;21,24;162,2
+14;466518;5712239;51,560237;14,516995;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0+2;4650;23,18;134,08;21,33;157,26
+15;466817;5712238;51,560242;14,521315;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;132,19;19,26;153,37
+16;467117;5712236;51,560248;14,525639;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130,32;21,26;153,5
+17;467410;5712235;51,560253;14,529872;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2+2;5302;25,18;130,37;23,26;155,55
+18;467710;5712234;51,560259;14,534202;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;133,78;21,26;156,96
+19;468010;5712232;51,560266;14,538519;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0+2;4650;23,18;134,53;21,26;157,71
+20;468291;5712231;51,56027;14,542576;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0+2;4650;23,18;133,36;21,13;156,54
+21;468571;5712230;51,560275;14,54661;Abspannmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);A+0;4632;19,48;135,28;17,31;154,76
+22;468842;5712229;51,56028;14,550523;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;134,43;21,23;157,61
+23;469122;5712228;51,560285;14,554561;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+4;4661;25,18;130;;155,18
+24;469408;5712227;51,56029;14,558691;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);KT+0;4640;20,72;130;;150,72
+25;469691;5712225;51,560295;14,562774;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+26;469981;5712224;51,5603;14,56696;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+27;470272;5712223;51,560305;14,571159;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+6;4664;27,18;130;;157,18
+28;470552;5712222;51,56031;14,575197;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+6;4664;27,18;130;;157,18
+29;470843;5712221;51,560314;14,579386;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+30;471134;5712220;51,560318;14,583586;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+31;471413;5712218;51,560323;14,587618;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+32;471694;5712217;51,560327;14,59166;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);KT+0;4640;20,72;130;;150,72
+33;471974;5712216;51,56033;14,5957;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18
+34;472274;5712215;51,560334;14,600035;Abspannmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);KWA+0;4644;19,48;130;;149,48
+35;472543;5712086;51,559188;14,603927;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18
+36;472814;5711956;51,558036;14,607838;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+6;4664;27,18;130;;157,18
+37;473077;5711830;51,556912;14,611653;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+6;4664;27,18;130;;157,18
+38;473349;5711700;51,555758;14,615573;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18
+39;473619;5711571;51,554604;14,619486;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0;4649;21,18;130;;151,18
+40;473890;5711441;51,553449;14,623406;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18
+41;474161;5711311;51,552295;14,627324;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+0+4;4651;25,18;130;;155,18
+42;474432;5711181;51,551141;14,631243;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18
+43;474703;5711052;51,54999;14,635156;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+4;4661;25,18;130;;155,18
+44;474973;5710923;51,54884;14,63906;Tragmast;HS-Pilzfundament;TGL 6926 Horizontalmast (vor 1963);T+2;4656;23,18;130;;153,18

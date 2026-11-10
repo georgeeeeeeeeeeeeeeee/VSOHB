@@ -1,0 +1,9 @@
+- Import aller Trassen
+- Auswahl einer Trasse
+- Berechnung der elektrischen Kennwerte
+- Unsymmetrie bei guter Datenquali der leiterfolge
+- Mastköpfe eingeben
+- Maststatiken
+- Import Geländeprofil
+- Export als geojsn oder shape für QGIS
+- 
