@@ -1,0 +1,65 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {"name": "380-kV Jänschwalde - Boxberg", "voltage": "380kV"},
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [14.4532, 51.8421],
+          [14.4600, 51.7800],
+          [14.4700, 51.7200],
+          [14.4800, 51.6500],
+          [14.5000, 51.5800],
+          [14.5300, 51.5000],
+          [14.5700, 51.4120]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"name": "380-kV Plessa - Großräschen - Jänschwalde", "voltage": "380kV"},
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [13.6100, 51.4800],
+          [13.7200, 51.5200],
+          [13.8800, 51.5800],
+          [14.0500, 51.7000],
+          [14.2800, 51.8500],
+          [14.4000, 51.8450],
+          [14.4532, 51.8421]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"name": "380-kV Plessa - Ragow", "voltage": "380kV"},
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [13.6100, 51.4800],
+          [13.7500, 51.5600],
+          [13.9000, 51.6500],
+          [14.1000, 51.7500],
+          [14.2800, 51.8500]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {"name": "380-kV Boxberg - Süden / Riesa", "voltage": "380kV"},
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [14.5700, 51.4120],
+          [14.4500, 51.3500],
+          [14.2000, 51.2800],
+          [13.9000, 51.2500],
+          [13.6000, 51.3000]
+        ]
+      }
+    }
+  ]
+}

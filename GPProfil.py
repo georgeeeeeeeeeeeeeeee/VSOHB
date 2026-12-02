@@ -13,7 +13,10 @@ from datetime import datetime
 from matplotlib.animation import FuncAnimation
 
 import os
+from pathlib import Path
 from config import *
+from apps.gpprofil.source_data import load_source_workbook
+from apps.gpprofil.map_2d import create_mast_map
 from geometry.directions import traverse_direction, norm
 from plots.plot_2d_xy import plot_2d_xy
 from plots.plot_profile_xz import plot_profile_xz
@@ -36,11 +39,10 @@ from plots.plot_ebenenmodell import plot_ebenenmodell
 from plots.plot_ebenenmodell_einspeisungen import plot_ebenenmodell_einspeisungen
 from plots.plot_ebenenmodell_zeitstrahl import plot_ebenenmodell_zeitstrahl
 from plots.plot_ebenenmodell_netzparameter import plot_ebenenmodell_netzparameter
+from plots.plot_lastgaenge import plot_lastgaenge
 from apps.thermik.Kabelthermik import create_thermische_kabelberechnung
 from apps.abspannung.Abspannung import create_abspannung
 from apps.simulation.Simulation import create_simulation
-
-#from plots.plot_lastgaenge import plot_lastgaenge
 
 plt.style.use("dark_background")
 
@@ -59,6 +61,9 @@ PFAD_LEITUNGEN380     = os.path.join(INPUT_DIR, "Leitungen380.csv")
 PFAD_LASTGAENGE       = os.path.join(INPUT_DIR, "Lastgaenge2025.csv")
 PFAD_LEITUNGEN_PRONET = os.path.join(INPUT_DIR, "LtgDaten_HS-Netz_260720.csv")
 PFAD_UWLISTE          = os.path.join(INPUT_DIR, "UWListe.csv")
+PFAD_SCHADEN          = os.path.join(INPUT_DIR, "Input Schaden alle.csv")
+PFAD_LEITUNGSSYSTEME  = os.path.join(INPUT_DIR, "Input Leitungssysteme.csv")
+SOURCE_INPUT_DIR      = Path(BASE_DIR) / "input"
 
 
 # ------------------------------------------------------
@@ -80,107 +85,53 @@ df_lastgaenge = None
 df_uw_liste = None
 sections = []
 current_mu = 1.0
-combo_schaden = None 
-combo_leitungssysteme = None
 schaden_spalte = None
 leitungssysteme_spalte = None
 ani = None 
+source_workbooks = {}
+data_files_tree = None
+data_load_status = None
+autoload_complete = False
+mitnetz_requested = False
 
-# ------------------------------------------------------
-# Splash Screen
-# ------------------------------------------------------
-def show_splash(root, duration_ms=1000):
-    splash = tk.Toplevel(root)
-    splash.overrideredirect(True)
-    splash.configure(bg="black")
 
-    img = Image.open(os.path.join(APP_DIR, "assets", "splash_winter.png")).resize((600, 350), Image.LANCZOS)
-    photo = ImageTk.PhotoImage(img)
+def register_loaded_file(name, path, records, details=""):
+    if data_files_tree is None or not data_files_tree.winfo_exists():
+        return
 
-    lbl = tk.Label(splash, image=photo, bg="black")
-    lbl.image = photo
-    lbl.pack()
+    values = (
+        f"{records:,}".replace(",", "."),
+        details,
+    )
+    if data_files_tree.exists(name):
+        data_files_tree.item(name, text=Path(path).name, values=values)
+    else:
+        data_files_tree.insert(
+            "",
+            "end",
+            iid=name,
+            text=Path(path).name,
+            values=values,
+        )
+    data_load_status.config(
+        text=f"{len(data_files_tree.get_children())} Dateien erfolgreich geladen"
+    )
 
-    splash.update_idletasks()
-    w, h = splash.winfo_width(), splash.winfo_height()
-    x = (splash.winfo_screenwidth() - w) // 2
-    y = (splash.winfo_screenheight() - h) // 2
-    splash.geometry(f"{w}x{h}+{x}+{y}")
 
-    splash.update()
-    root.after(duration_ms, splash.destroy)
-
-# ------------------------------------------------------
-# Hilfsfunktionen
-# ------------------------------------------------------
-
-def get_mastfunktion(i):
-    for col in df.columns:
-        if "funktion" in col.lower():
-            t = str(df.loc[i, col]).lower()
-            if "abspann" in t:
-                return "Abspannmast"
-            if "end" in t:
-                return "Endmast"
-            if "trag" in t:
-                return "Tragmast"
-    return "Tragmast"
-
-def set_axes_equal_3d(ax):
-    limits = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
-    spans = limits[:, 1] - limits[:, 0]
-    centers = limits.mean(axis=1)
-    r = max(spans) / 2
-    ax.set_xlim(centers[0] - r, centers[0] + r)
-    ax.set_ylim(centers[1] - r, centers[1] + r)
-    ax.set_zlim(centers[2] - r, centers[2] + r)
-
-# ------------------------------------------------------
-# Kettenlinie
-# ------------------------------------------------------
-def catenary_xz(p1, p2, a, n=80):
-    dx = np.linalg.norm(p2[:2] - p1[:2])
-    x0 = dx / 2
-    z1, z2 = p1[2], p2[2]
-
-    for _ in range(15):
-        f = a * (np.cosh((dx - x0) / a) - np.cosh(x0 / a)) - (z2 - z1)
-        df = -np.sinh((dx - x0) / a) + np.sinh(x0 / a)
-        if abs(df) < 1e-10:
-            break
-        x0 -= f / df
-
-    y0 = z1 - a * np.cosh(x0 / a)
-    xs = np.linspace(0, dx, n)
-    zs = a * np.cosh((xs - x0) / a) + y0
-    return xs, zs
+def load_source_file(name, path):
+    source = load_source_workbook(Path(path))
+    source_workbooks[name] = source["data"]
+    register_loaded_file(
+        name,
+        path,
+        source["rows"],
+        f"{source['located_rows']:,}".replace(",", ".") + " mit Koordinaten",
+    )
+    return source["data"]
 
 # ------------------------------------------------------
 # CSVs laden
 # ------------------------------------------------------
-def load_trasse():
-    global df
-    path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
-    if not path:
-        return
-    df = pd.read_csv(path, sep=";", decimal=",", encoding="latin1")
-    compute_sections()
-    section_combo["values"] = [
-        f"Spannfeld {i+1}: Mast {s+1}-{e+1}"
-        for i, (s, e) in enumerate(sections)
-    ]
-    mast_combo["values"] = [f"Mast {i+1}" for i in range(len(df))]
-    status_trasse.config(text="✔", fg=OK)
-
-def load_seile():
-    global df_seil
-    path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
-    if not path:
-        return
-    df_seil = pd.read_csv(path, sep=";", decimal=",", encoding="latin1", header=None)
-    combo_seil["values"] = sorted(df_seil.iloc[2:, 0].unique())
-    status_seil.config(text="✔", fg=OK)
-
 def load_knoten(path=None):
     global df_knoten
 
@@ -203,7 +154,7 @@ def load_knoten(path=None):
     print("Knoten 110 geladen:", path)
     print(df_knoten.columns)
 
-    status_knoten.config(text="✔", fg=OK)
+    register_loaded_file("Knoten 110", path, len(df_knoten))
 
 def load_knoten380(path=None):
     global df_knoten380
@@ -227,7 +178,7 @@ def load_knoten380(path=None):
     print("Knoten 380 geladen:", path)
     print(df_knoten380.columns)
 
-    status_knoten380.config(text="✔", fg=OK)
+    register_loaded_file("Knoten 380", path, len(df_knoten380))
 
 def load_verbindungen(path=None):
     global df_verbindungen
@@ -254,7 +205,7 @@ def load_verbindungen(path=None):
     print("Spalten Leitungen 110:")
     print(df_verbindungen.columns.tolist())
 
-    status_verbindungen.config(text="✔", fg=OK)
+    register_loaded_file("Leitungen 110", path, len(df_verbindungen))
 
 def load_verbindungen380(path=None):
     global df_verbindungen380
@@ -278,7 +229,7 @@ def load_verbindungen380(path=None):
     print("Leitungen 380 geladen:", path)
     print(df_verbindungen380.columns.tolist())
 
-    status_verbindungen380.config(text="✔", fg=OK)
+    register_loaded_file("Leitungen 380", path, len(df_verbindungen380))
 
 def load_lastgaenge(path=None):
     global df_lastgaenge
@@ -304,7 +255,7 @@ def load_lastgaenge(path=None):
     print("Lastgänge geladen:", path)
     print(df_lastgaenge.columns)
 
-    status_lastgaenge.config(text="✔", fg=OK)
+    register_loaded_file("Lastgänge", path, len(df_lastgaenge))
 
 def load_leitungen_pronet(path=None):
     global df_leitungen_pronet
@@ -328,7 +279,7 @@ def load_leitungen_pronet(path=None):
     print("ProNet geladen:", path)
     print(df_leitungen_pronet.columns.tolist())
 
-    status_leitungen_pronet.config(text="✔", fg=OK)
+    register_loaded_file("ProNet-Leitungsdaten", path, len(df_leitungen_pronet))
 
 def load_uw_liste(path=None):
     global df_uw_liste
@@ -352,17 +303,15 @@ def load_uw_liste(path=None):
     print("UW-Liste geladen:", path)
     print(df_uw_liste.columns.tolist())
 
-    status_uw_liste.config(text="✔", fg=OK)
+    register_loaded_file("UW-Liste", path, len(df_uw_liste))
 
-def load_schaden():
+def load_schaden(path=None):
     global df_schaden
-    path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
-    if not path:
-        return
+    if path is None:
+        path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
     df_schaden = pd.read_csv(path, sep=";", decimal=",", encoding="latin1")
-    combo_schaden["values"] = []
-
-
     # ---------------------------------
     # (Daten bereinigen) #NV aus excel
     # ---------------------------------
@@ -379,361 +328,224 @@ def load_schaden():
     )
     # ---------------------------------
 
-    status_schaden.config(text="✔", fg=OK)
+    register_loaded_file("Instandhaltung", path, len(df_schaden))
 
-    # ---------------------------------
-    # Dropdown Schadensarten füllen
-    # ---------------------------------
-    schaden_spalten = [
-    col for col in [
-        "Fundament",
-        "Konstruktion unten",
-        "Isolation",
-        "Konstruktion oben",
-        "Schadensfaktor"
-    ]
-    if col in df_schaden.columns
-]
-
-    combo_schaden["values"] = schaden_spalten
-
-    if schaden_spalten:
-        combo_schaden.current(0)
-    # ---------------------------------
-
-def load_leitungssysteme():
+def load_leitungssysteme(path=None):
     global df_leitungssysteme
-    path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
-    if not path:
-        return
+    if path is None:
+        path = filedialog.askopenfilename(initialdir=INPUT_DIR, filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
     df_leitungssysteme = pd.read_csv(path, sep=";", decimal=",", encoding="latin1")
-    status_leitungssysteme.config(text="✔", fg=OK)
-
-    # ---------------------------------
-    # Dropdown Leitungsdaten füllen
-    # ---------------------------------
-    leitungssysteme_spalten = [
-    col for col in [
-        "Material",
-        "Zulässige Leitertemperatur",
-        "Nennstrom [A]",
-        "Querschnitt [mm]",
-        "Betriebsspannung [kV]"
-    ]
-    if col in df_leitungssysteme.columns
-]
-
-    combo_leitungssysteme["values"] = leitungssysteme_spalten
-
-    if leitungssysteme_spalten:
-        combo_leitungssysteme.current(0)
-    # ---------------------------------
-
-
-def on_seiltyp_select(_=None):
-    combo_nq["values"] = sorted(
-        df_seil[df_seil.iloc[:, 0] == combo_seil.get()].iloc[:, 1].unique()
-    )
-
-
-def on_nq_select(_=None):
-    global current_mu
-    row = df_seil[
-        (df_seil.iloc[:, 0] == combo_seil.get()) &
-        (df_seil.iloc[:, 1] == combo_nq.get())
-    ]
-    if not row.empty:
-        current_mu = float(row.iloc[0, 2])
-        label_mu.config(text=f"G = {current_mu:.3f} kg/m")
-
-# ------------------------------------------------------
-# Abschnitte
-# ------------------------------------------------------
-def compute_sections():
-    global sections
-    sections = []
-    idx = [i for i in range(len(df))
-           if get_mastfunktion(i) in ["Abspannmast", "Endmast"]]
-    for i in range(len(idx) - 1):
-        sections.append((idx[i], idx[i + 1]))
-
-# ------------------------------------------------------
-# Trassenstatistik
-# ------------------------------------------------------
-def show_trassenstatistik():
-    length = 0
-    for i in range(len(df) - 1):
-        p1 = df.loc[i, ["X-Koordinate", "Y-Koordinate"]].values
-        p2 = df.loc[i + 1, ["X-Koordinate", "Y-Koordinate"]].values
-        length += np.linalg.norm(p2 - p1)
-
-    total_weight = length * current_mu
-
-    txt = (
-        f"Trassenlänge: {length:.1f} m\n"
-        f"Anzahl Masten: {len(df)}\n"
-        f"Spannfelder: {len(sections)}\n\n"
-        f"Seillänge (≈): {length:.1f} m\n"
-        f"Seilgewicht: {total_weight:.1f} kg\n"
-        f"Gewichtskraft: {total_weight * G_CONST:.1f} N"
-    )
-
-    win = tk.Toplevel(root)
-    win.title("Trassenstatistik")
-    win.configure(bg=BG)
-    tk.Label(win, text=txt, fg=FG, bg=BG,
-             font=("Segoe UI", 11), justify="left").pack(padx=20, pady=20)
-
+    register_loaded_file("Leitungssysteme (Altbestand)", path, len(df_leitungssysteme))
 
 # ------------------------------------------------------
 # GUI
 # ------------------------------------------------------
 root = tk.Tk()
-root.withdraw()
-show_splash(root, 500)
-
-# Hauptfenster nach dem Splash anzeigen.
-# Das automatische Laden darf NICHT direkt danach synchron laufen,
-# weil sonst der Tkinter-Eventloop blockiert und der Splash hängt.
-root.after(500, root.deiconify)
-
-root.title("GPProfil")
-root.geometry("900x720")
+root.title("GPProfil | MitNetz")
+root.geometry("1180x760")
+root.minsize(1000, 680)
 root.configure(bg=BG)
+root.option_add("*Button.relief", "flat")
+root.option_add("*Button.borderWidth", 0)
+root.option_add("*Button.padX", 12)
+root.option_add("*Button.padY", 7)
+root.option_add("*Button.font", ("Segoe UI", 10))
+root.option_add("*Button.activeBackground", "#3b5b54")
+root.option_add("*Button.activeForeground", "white")
+
+style = ttk.Style(root)
+if "clam" in style.theme_names():
+    style.theme_use("clam")
+style.configure("TNotebook", background=BG, borderwidth=0)
+style.configure("TNotebook.Tab", padding=(16, 10), font=("Segoe UI", 10))
+style.configure(
+    "TCombobox",
+    fieldbackground="#252b30",
+    background="#303a40",
+    foreground=FG,
+    arrowcolor=FG,
+    padding=6,
+)
+style.configure(
+    "Treeview",
+    background="#252b30",
+    fieldbackground="#252b30",
+    foreground=FG,
+    rowheight=30,
+    borderwidth=0,
+    font=("Segoe UI", 9),
+)
+style.configure(
+    "Treeview.Heading",
+    background="#303a40",
+    foreground=FG,
+    font=("Segoe UI", 9, "bold"),
+    relief="flat",
+)
+style.map("Treeview", background=[("selected", "#236f63")])
+
+header = tk.Frame(root, bg="#141a1e", height=68)
+header.pack(fill="x")
+header.pack_propagate(False)
+tk.Label(
+    header,
+    text="GPProfil",
+    bg="#141a1e",
+    fg="#eef4f3",
+    font=("Segoe UI", 18, "bold"),
+).pack(side="left", padx=(28, 12))
+tk.Label(
+    header,
+    text="NETZ- UND ENERGIESYSTEME",
+    bg="#141a1e",
+    fg="#8ea29f",
+    font=("Segoe UI", 9, "bold"),
+).pack(side="left", pady=(6, 0))
+
+home_view = tk.Frame(root, bg=BG)
+home_view.pack(fill="both", expand=True, padx=30, pady=26)
+home_view.grid_columnconfigure(0, weight=3, uniform="home")
+home_view.grid_columnconfigure(1, weight=2, uniform="home")
+home_view.grid_rowconfigure(1, weight=1)
+
+tk.Label(
+    home_view,
+    text="Arbeitsbereich auswählen",
+    bg=BG,
+    fg=FG,
+    font=("Segoe UI", 22, "bold"),
+).grid(row=0, column=0, sticky="w", pady=(0, 22))
+program_grid = tk.Frame(home_view, bg=BG)
+program_grid.grid(row=1, column=0, sticky="nsew", padx=(0, 26))
+program_grid.grid_columnconfigure((0, 1), weight=1, uniform="program")
+program_grid.grid_rowconfigure((0, 1), weight=1, uniform="program")
+
+files_panel = tk.Frame(home_view, bg="#20272c", padx=18, pady=16)
+files_panel.grid(row=0, column=1, rowspan=2, sticky="nsew")
+files_panel.grid_rowconfigure(1, weight=1)
+files_panel.grid_columnconfigure(0, weight=1)
+tk.Label(
+    files_panel,
+    text="Eingelesene Dateien",
+    bg="#20272c",
+    fg=FG,
+    font=("Segoe UI", 13, "bold"),
+).grid(row=0, column=0, sticky="w", pady=(0, 12))
+data_files_tree = ttk.Treeview(
+    files_panel,
+    columns=("records", "details"),
+    show="tree headings",
+    selectmode="browse",
+)
+data_files_tree.heading("#0", text="Datei")
+data_files_tree.heading("records", text="Zeilen")
+data_files_tree.heading("details", text="Lage")
+data_files_tree.column("#0", width=210, anchor="w")
+data_files_tree.column("records", width=72, anchor="e")
+data_files_tree.column("details", width=150, anchor="w")
+data_files_tree.grid(row=1, column=0, sticky="nsew")
+data_load_status = tk.Label(
+    files_panel,
+    text="Daten werden automatisch eingelesen",
+    bg="#20272c",
+    fg="#9eaeab",
+    anchor="w",
+    font=("Segoe UI", 9),
+)
+data_load_status.grid(row=2, column=0, sticky="ew", pady=(12, 0))
 
 notebook = ttk.Notebook(root)
-notebook.pack(fill="both", expand=True)
-
-# Dateneingabe
-tab1 = tk.Frame(notebook, bg=BG)
-notebook.add(tab1, text="Dateneingabe")
-f = tk.Frame(tab1, bg=BG)
-f.pack(expand=True)
-
-tk.Button(f, text="Trassen-CSV laden", command=load_trasse,
-          bg=BTN, fg=FG, width=28).grid(row=0, column=0, pady=6)
-status_trasse = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_trasse.grid(row=0, column=1)
-
-tk.Button(f, text="Seile-CSV laden", command=load_seile,
-          bg=BTN, fg=FG, width=28).grid(row=1, column=0, pady=6)
-status_seil = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_seil.grid(row=1, column=1)
-
-tk.Button(f, text="Schadensklassen laden", command=load_schaden,
-          bg=BTN, fg=FG, width=28).grid(row=2, column=0, pady=6)
-status_schaden = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_schaden.grid(row=2, column=1)
-
-tk.Button(f, text="Leitungssysteme laden", command=load_leitungssysteme,
-          bg=BTN, fg=FG, width=28).grid(row=3, column=0, pady=6)
-status_leitungssysteme = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_leitungssysteme.grid(row=3, column=1)
-
-tk.Button(f, text="Knotenpunkte 110 laden", command=load_knoten,
-          bg=BTN, fg=FG, width=28).grid(row=4, column=0, pady=6)
-status_knoten = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_knoten.grid(row=4, column=1)
-
-tk.Button(f, text="Leitungen 110 zu Knoten laden", command=load_verbindungen,
-          bg=BTN, fg=FG, width=28).grid(row=5, column=0, pady=6)
-status_verbindungen = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_verbindungen.grid(row=5, column=1)
-
-tk.Button(f, text="Lastgänge laden", command=load_lastgaenge,
-          bg=BTN, fg=FG, width=28).grid(row=6, column=0, pady=6)
-status_lastgaenge = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_lastgaenge.grid(row=6, column=1)
-
-tk.Button(f, text="ProNet Leitungsdaten laden", command=load_leitungen_pronet,
-          bg=BTN, fg=FG, width=28).grid(row=7, column=0, pady=6)
-status_leitungen_pronet = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_leitungen_pronet.grid(row=7, column=1)
-
-tk.Button(f, text="UW Liste laden", command=load_uw_liste,
-          bg=BTN, fg=FG, width=28).grid(row=8, column=0, pady=6)
-status_uw_liste = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_uw_liste.grid(row=8, column=1)
-
-tk.Button(f, text="Knotenpunkte 380 laden", command=load_knoten380,
-          bg=BTN, fg=FG, width=28).grid(row=9, column=0, pady=6)
-status_knoten380 = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_knoten380.grid(row=9, column=1)
-
-tk.Button(f, text="Leitungen 380 zu Knoten laden", command=load_verbindungen380,
-          bg=BTN, fg=FG, width=28).grid(row=10, column=0, pady=6)
-status_verbindungen380 = tk.Label(f, text="✖", fg=ERR, bg=BG)
-status_verbindungen380.grid(row=10, column=1)
-
-tk.Label(f, text="Krümmung a₁", bg=BG, fg=FG).grid(row=11, column=0)
-entry_a = tk.Entry(f)
-entry_a.insert(0, "800")
-entry_a.grid(row=11, column=1)
-
-tk.Label(f, text="Seiltyp", bg=BG, fg=FG).grid(row=12, column=0)
-combo_seil = ttk.Combobox(f, state="readonly")
-combo_seil.grid(row=12, column=1)
-combo_seil.bind("<<ComboboxSelected>>", on_seiltyp_select)
-
-tk.Label(f, text="Nennquerschnitt", bg=BG, fg=FG).grid(row=13, column=0)
-combo_nq = ttk.Combobox(f, state="readonly")
-combo_nq.grid(row=13, column=1)
-combo_nq.bind("<<ComboboxSelected>>", on_nq_select)
-
-label_mu = tk.Label(f, text="G = – kg/m", bg=BG, fg=FG)
-label_mu.grid(row=14, column=0, columnspan=2)
-
-# Trasse
-tab2 = tk.Frame(notebook, bg=BG)
-notebook.add(tab2, text="Trasse")
-tk.Button(tab2, text="Trassenstatistik anzeigen",
-          command=show_trassenstatistik,
-          bg=BTN, fg=FG, width=32).pack(pady=10)
-
-# Spannfeld
-tab3 = tk.Frame(notebook, bg=BG)
-notebook.add(tab3, text="Spannfeld")
-tk.Button(tab3, text="2D Plot X–Y",
-          command=lambda: plot_2d_xy(df, sections, get_mastfunktion),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-section_combo = ttk.Combobox(tab3, state="readonly", width=40)
-section_combo.pack(pady=10)
-
-tk.Button(tab3, text="3D Plot Abschnitt",
-          command=lambda: plot_3d_section(
-            df,
-            sections,
-            section_combo.current(),
-            float(entry_a.get())
-        ),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab3, text="2D Profil X–Z",
-          command=lambda: plot_profile_xz(
-            df,
-            sections,
-            section_combo.current()
-        ),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-# Mast
-tab4 = tk.Frame(notebook, bg=BG)
-notebook.add(tab4, text="Mast")
-mast_combo = ttk.Combobox(tab4, state="readonly", width=40)
-mast_combo.pack(pady=10)
-
-tk.Button(tab4, text="3D Mast mit Kräften",
-          command=lambda: plot_mast_3d(
-            df,
-            mast_combo.current(),
-            float(entry_a.get()),
-            current_mu
-        ),
-          bg=BTN, fg=FG, width=32).pack(pady=10)
+app_pages = []
+program_pages = {}
 
 
-# Instandhaltung
-
-tab5 = tk.Frame(notebook, bg=BG)
-notebook.add(tab5, text="Instandhaltung")
-
-combo_schaden = ttk.Combobox(tab5, state="readonly", width=40)
-combo_schaden.pack(pady=10)
-
-tk.Button(tab5, text="Schadensklassen plot",
-          command=lambda: plot_schaden(df_schaden, combo_schaden.get())
-           if df_schaden is not None and combo_schaden.get() != ""
-            else messagebox.showwarning("Fehler", "Bitte Schadensdaten laden und Auswahl treffen"),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab5, text="Alterssklassen plot",
-          command=lambda: plot_alter(df_schaden),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab5, text="Altersverteilung plot",
-          command=lambda: plot_alter_hist(df_schaden),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab5, text="Schadensverteilung plot",    
-          command=lambda: plot_schaden_hist(df_schaden),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab5, text="Heatmap Alter vs Schaden",
-          command=lambda: plot_heatmap_alter_schaden(df_schaden),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
+def show_home():
+    global mitnetz_requested
+    mitnetz_requested = False
+    notebook.pack_forget()
+    home_view.pack(fill="both", expand=True, padx=30, pady=26)
+    program_nav.pack_forget()
 
 
-# Leitungssysteme
+def show_program(program_key):
+    global mitnetz_requested
 
-tab6 = tk.Frame(notebook, bg=BG)
-notebook.add(tab6, text="Leitungssysteme")
+    if program_key == "MitNetz":
+        mitnetz_requested = True
+        home_view.pack_forget()
+        notebook.pack_forget()
+        program_nav.pack(side="right", padx=24)
+        if "Masten" in source_workbooks:
+            root.after(0, open_mitnetz_map)
+        else:
+            data_load_status.config(text="Mastkoordinaten werden eingelesen; die Karte öffnet danach")
+        return
 
-combo_leitungssysteme = ttk.Combobox(tab6, state="readonly", width=40)
-combo_leitungssysteme.pack(pady=10)
+    program = program_pages[program_key]
+    for page in app_pages:
+        notebook.tab(page, state="hidden")
+    for page in program["pages"]:
+        notebook.tab(page, state="normal")
+    home_view.pack_forget()
+    notebook.pack(fill="both", expand=True, padx=18, pady=(8, 18))
+    program_nav.pack(side="right", padx=24)
+    notebook.select(program["selected"])
 
-tk.Button(tab6, text="Leitungssysteme plot",
-          command=lambda: plot_leitungssysteme(df_leitungssysteme, combo_leitungssysteme.get()),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
 
-# Knotenkarte
+def open_mitnetz_map():
+    global mitnetz_requested
+    if not mitnetz_requested:
+        return
 
-tab7 = tk.Frame(notebook, bg=BG)
-notebook.add(tab7, text="Knotenkarte")
+    masts = source_workbooks.get("Masten")
+    if masts is None:
+        if autoload_complete:
+            mitnetz_requested = False
+            messagebox.showwarning(
+                "MitNetz",
+                "Die Maststammdaten konnten nicht eingelesen werden.",
+            )
+            show_home()
+        return
 
-tk.Button(tab7, text="Knotenkarte nackig",
-          command=lambda: plot_knoten(df_knoten, df_verbindungen),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
+    try:
+        result = create_mast_map(
+            masts,
+            GPROFIL_OUTPUT_DIR / "HTML" / "MitNetz_Mastkarte.html",
+            maintenance=df_schaden,
+            knots380=df_knoten380,
+            lines380=df_verbindungen380,
+            systems=source_workbooks.get("Leitungssysteme"),
+        )
+        mitnetz_requested = False
+        data_load_status.config(
+            text=f"Karte geöffnet: {result['displayed']:,} Masten".replace(",", ".")
+        )
+    except Exception as error:
+        mitnetz_requested = False
+        messagebox.showerror("MitNetz", f"Die Karte konnte nicht geöffnet werden:\n{error}")
+        show_home()
 
-tk.Button(tab7, text="Knotenkarte Beseilung",
-          command=lambda: plot_knoten_beseilung(df_knoten, df_verbindungen),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
 
-tk.Button(tab7, text="Knotenkarte Ampacity ProNet",
-          command=lambda: plot_knoten_ampacity_pronet(df_knoten, df_verbindungen, df_leitungen_pronet),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Knotenkarte Ampacity Differenz ProNet",
-          command=lambda: plot_knoten_ampacity_differenz_pronet(df_knoten, df_verbindungen, df_leitungen_pronet),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Knotenkarte Auslastung Mittelwert MW",
-          command=lambda: plot_knoten_auslastung1(df_knoten, df_verbindungen, df_lastgaenge),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Knotenkarte Auslastung Mittelwert %",
-          command=lambda: plot_knoten_auslastung2(df_knoten, df_verbindungen, df_lastgaenge, df_leitungen_pronet),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Knotenkarte mit Symbolen",
-          command=lambda: plot_knoten_symbolkarte(df_knoten, df_verbindungen, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Ebenenmodell",
-          command=lambda: plot_ebenenmodell(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Ebenenmodell mit Einspeisung",
-          command=lambda: plot_ebenenmodell_einspeisungen(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Ebenenmodell mit Zeitstrahl",
-          command=lambda: plot_ebenenmodell_zeitstrahl(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Ebenenmodell mit Netzparametern (begrenzt lauffähig)",
-          command=lambda: plot_ebenenmodell_netzparameter(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Lastgaenge",
-          command=lambda: plot_lastgaenge(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
-
-tk.Button(tab7, text="Bilanzen",
-          command=lambda: plot_bilanzen(df_knoten, df_verbindungen, df_knoten380, df_verbindungen380,df_leitungen_pronet, df_lastgaenge, df_uw_liste),
-          bg=BTN, fg=FG, width=32).pack(pady=6)
+program_nav = tk.Button(
+    header,
+    text="Programmauswahl",
+    command=show_home,
+    bg="#26363a",
+    fg="#dce8e5",
+    activebackground="#34544f",
+    activeforeground="white",
+    relief="flat",
+    padx=16,
+    pady=8,
+    font=("Segoe UI", 9, "bold"),
+    cursor="hand2",
+)
 
 tab_thermik = ttk.Frame(notebook)
-notebook.add(tab_thermik, text="Thermik")
+notebook.add(tab_thermik, text="Kabelthermik")
 
 create_thermische_kabelberechnung(tab_thermik)
 
@@ -743,54 +555,43 @@ notebook.add(tab_abspannung, text="Abspannung")
 create_abspannung(tab_abspannung)
 
 tab_simulation = ttk.Frame(notebook)
-notebook.add(tab_simulation, text="simulation")
+notebook.add(tab_simulation, text="Wärmesimulation")
 
 create_simulation(tab_simulation)
 
-tab10 = tk.Frame(notebook, bg=BG)
-notebook.add(tab10, text="To Do")
+app_pages = [tab_thermik, tab_simulation, tab_abspannung]
+program_pages = {
+    "Kabelthermik": {"pages": [tab_thermik], "selected": tab_thermik},
+    "Wärmesimulation": {"pages": [tab_simulation], "selected": tab_simulation},
+    "Abspannung": {"pages": [tab_abspannung], "selected": tab_abspannung},
+}
+for page in app_pages:
+    notebook.tab(page, state="hidden")
 
-text = tk.Text(
-    tab10,
-    bg=BG,
-    fg=FG,
-    insertbackground=FG,      # Cursorfarbe
-    selectbackground="#404040",
-    relief="flat",
-    borderwidth=0,
-    font=("Segoe UI", 10),
-    wrap="word"
-)
-
-text.pack(fill="both", expand=True)
-
-text.insert("1.0", """
-GPProfil
-
-To Do
-----------
-• Bilanzen für Knoten aufstellen
-• Erzeuger (Einspeisung) / Verbraucher (Verbrauch) / Durchleiter (Umgesetzte Energie)        
-• Bilanz für ganzes Netz aufstellen (Checksumme mit Sammelschienen und gesamte Summe)
-• fehlende LXX in original Datei ablegen
-• evtl. Pfeile für Lastflüsse und Werte somit als Betrag darstellen (beachte original Pfeile)           
-• 3D-Karte mit Einspeisung / Ausspeisung in z-Achse (sinnvoll Einspeisungen lieber horizontal ?)
-• Ebenenmodell
-    • Absprung in andere Systeme
-    • Leitungen aufsteigend sortieren
-    • Layer (mittl. Belastung / Ice / Beseilung / Izul_Last) 
-• wie wird Auslastung definiert ? (Stunde / Tag / Woche / Monat / Jahr)
-    • Index bilden ? genügen Mittelwerte ?
-            
-----------
-
-Version 0.1
-© Georg Püschel
-""")
-
-# optional: schreibgeschützt
-text.config(state="disabled")
-
+program_cards = [
+    ("MitNetz", "Netzkarte öffnen\nZeitstrahl und Lastgänge", "#1c554d"),
+    ("Kabelthermik", "Kabelberechnung\nFEM-Simulation", "#254d67"),
+    ("Wärmesimulation", "Wärmepumpen, Speicher\nund thermische Systeme", "#665132"),
+    ("Abspannung", "Mast- und Seilberechnung\nmechanische Auslegung", "#4b435f"),
+]
+for index, (name, description, color) in enumerate(program_cards):
+    row, column = divmod(index, 2)
+    tk.Button(
+        program_grid,
+        text=f"{name}\n{description}",
+        command=lambda program=name: show_program(program),
+        bg=color,
+        fg="#f3f7f6",
+        activebackground="#367c70",
+        activeforeground="white",
+        relief="flat",
+        anchor="w",
+        justify="left",
+        padx=22,
+        pady=20,
+        font=("Segoe UI", 12, "bold"),
+        cursor="hand2",
+    ).grid(row=row, column=column, sticky="nsew", padx=7, pady=7)
 
 # ------------------------------------------------------
 # Automatisches Laden der Standarddateien
@@ -804,6 +605,9 @@ def autoload():
     print("=" * 60)
 
     dateien = [
+        ("Leitungssysteme", SOURCE_INPUT_DIR / "HS_Leitungssystem-HS_Stammdaten.xlsx", lambda path: load_source_file("Leitungssysteme", path)),
+        ("Masten", SOURCE_INPUT_DIR / "HS_Mast-HS_Stammdaten.xlsx", lambda path: load_source_file("Masten", path)),
+        ("Umspannwerke", SOURCE_INPUT_DIR / "HS_Umspannwerk_Stammdaten.xlsx", lambda path: load_source_file("Umspannwerke", path)),
         ("Knoten 110", PFAD_KNOTEN110, load_knoten),
         ("Leitungen 110", PFAD_LEITUNGEN110, load_verbindungen),
         ("Knoten 380", PFAD_KNOTEN380, load_knoten380),
@@ -811,6 +615,8 @@ def autoload():
         ("Lastgänge", PFAD_LASTGAENGE, load_lastgaenge),
         ("ProNet", PFAD_LEITUNGEN_PRONET, load_leitungen_pronet),
         ("UW-Liste", PFAD_UWLISTE, load_uw_liste),
+        ("Instandhaltung", PFAD_SCHADEN, load_schaden),
+        ("Leitungssysteme (Altbestand)", PFAD_LEITUNGSSYSTEME, load_leitungssysteme),
     ]
 
     for name, path, funktion in dateien:
@@ -849,7 +655,13 @@ def autoload():
 # Die Dateien werden einzeln mit kurzen Eventloop-Pausen geladen,
 # damit das GUI während des Startvorgangs bedienbar bleibt.
 def autoload_async(index=0):
+    global autoload_complete
+
     dateien = [
+        ("Instandhaltung", PFAD_SCHADEN, load_schaden),
+        ("Leitungssysteme", SOURCE_INPUT_DIR / "HS_Leitungssystem-HS_Stammdaten.xlsx", lambda path: load_source_file("Leitungssysteme", path)),
+        ("Masten", SOURCE_INPUT_DIR / "HS_Mast-HS_Stammdaten.xlsx", lambda path: load_source_file("Masten", path)),
+        ("Umspannwerke", SOURCE_INPUT_DIR / "HS_Umspannwerk_Stammdaten.xlsx", lambda path: load_source_file("Umspannwerke", path)),
         ("Knoten 110", PFAD_KNOTEN110, load_knoten),
         ("Leitungen 110", PFAD_LEITUNGEN110, load_verbindungen),
         ("Knoten 380", PFAD_KNOTEN380, load_knoten380),
@@ -860,11 +672,16 @@ def autoload_async(index=0):
     ]
 
     if index >= len(dateien):
+        autoload_complete = True
+        if not data_files_tree.get_children():
+            data_load_status.config(text="Keine Eingabedateien eingelesen")
         print()
         print("=" * 60)
         print("Automatisches Laden beendet")
         print("=" * 60)
         print()
+        if mitnetz_requested:
+            root.after(100, open_mitnetz_map)
         return
 
     name, path, funktion = dateien[index]
@@ -882,14 +699,17 @@ def autoload_async(index=0):
             funktion(path)
             print("  FUNKTION BEENDET:", name)
             print("  OK")
+            if name in ("Masten", "Knoten 380", "Leitungen 380") and mitnetz_requested:
+                root.after(0, open_mitnetz_map)
         except Exception as e:
             print("  FEHLER:", e)
+            data_load_status.config(text=f"Fehler beim Einlesen: {name}")
 
     # Erst nach Rückgabe an den Tkinter-Eventloop weitermachen.
     root.after(50, lambda: autoload_async(index + 1))
 
 
-root.after(600, autoload_async)
+root.after(300, autoload_async)
 
 root.mainloop()
 
