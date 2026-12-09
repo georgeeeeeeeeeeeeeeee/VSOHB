@@ -941,7 +941,7 @@ def create_mast_map(
                 lat=trace_data["lat"],
                 lon=trace_data["lon"],
                 mode="lines",
-                line={"width": 1.25, "color": route_palette[route_index % len(route_palette)]},
+                line={"width": 2.0, "color": route_palette[route_index % len(route_palette)]},
                 hovertext=[route_name] * len(trace_data["lat"]),
                 hovertemplate="<b>%{hovertext}</b><extra></extra>",
                 name=route_name,
@@ -1041,7 +1041,7 @@ def create_mast_map(
             textfont={"size": 8, "color": "#182b30"},
             text=[""] * len(points),
             marker={
-                "size": 4,
+                "size": 6,
                 "color": "#183d49",
                 "opacity": 0.95,
             },
@@ -1082,6 +1082,7 @@ def create_mast_map(
     const mastTraceIndex = {mast_trace_index};
     const open380TraceIndices = {json.dumps(open380_trace_indices)};
     const routeStylePalette = {json.dumps(route_palette, ensure_ascii=True)};
+    const basemapLayer = {json.dumps(basemap_layer, ensure_ascii=True)};
 
     const panelStyle = document.createElement('style');
     panelStyle.textContent = `
@@ -1109,6 +1110,7 @@ def create_mast_map(
       <h3>Ebenen</h3>
       <div class="control-row"><input id="show-masts" type="checkbox" checked><label for="show-masts">Masten</label></div>
       <div class="control-row"><input id="show-110" type="checkbox" checked><label for="show-110">110-kV-Trassen</label></div>
+    <div class="control-row"><input id="show-basemap" type="checkbox" checked><label for="show-basemap">Hintergrundkarte</label></div>
     <div class="control-row"><input id="show-l1" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L1']}"></span><label for="show-l1">Phasen L1 (LFP)</label></div>
     <div class="control-row"><input id="show-l2" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L2']}"></span><label for="show-l2">Phasen L2 (LFP)</label></div>
     <div class="control-row"><input id="show-l3" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L3']}"></span><label for="show-l3">Phasen L3 (LFP)</label></div>
@@ -1160,6 +1162,10 @@ def create_mast_map(
     let show380 = false;
     let request380 = null;
     let cached380 = null;
+
+    panel.querySelector('#show-basemap').addEventListener('change', event => {{
+        Plotly.relayout(graph, {{'map.layers': event.target.checked ? [basemapLayer] : []}});
+    }});
 
     function applyRouteSelection() {{
       const selected = routeSelect.value;

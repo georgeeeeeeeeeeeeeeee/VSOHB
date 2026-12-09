@@ -307,6 +307,8 @@ class MapTests(unittest.TestCase):
         self.assertIn('id="show-l1" type="checkbox" checked', html)
         self.assertIn('id="show-l2" type="checkbox" checked', html)
         self.assertIn('id="show-l3" type="checkbox" checked', html)
+        self.assertIn('id="show-basemap" type="checkbox" checked', html)
+        self.assertIn("'map.layers': event.target.checked ? [basemapLayer] : []", html)
         self.assertIn('function fitSelectedRoute(routeName)', html)
         self.assertIn('show110 && phaseActive && zoom >= 13', html)
         self.assertIn('Für diese Trasse sind keine Phasen zugeordnet.', html)
@@ -318,6 +320,8 @@ class MapTests(unittest.TestCase):
         self.assertIn('updateSystems();', html)
         route_trace = next(trace for trace in figure.data if trace.name == "T")
         self.assertEqual(route_trace.line.color, "#202428")
+        self.assertEqual(route_trace.line.width, 2.0)
+        self.assertEqual(next(trace for trace in figure.data if trace.name == "Masten").marker.size, 6)
         self.assertIn('Plotly.restyle(graph, {visible: visibility}, indices)', html)
 
 
