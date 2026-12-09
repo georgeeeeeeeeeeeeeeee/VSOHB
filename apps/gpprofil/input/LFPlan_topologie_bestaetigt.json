@@ -1,0 +1,9 @@
+{
+  "edges": [
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["76658383#815076#240#D0_S_HSST", "76658382#483539#240#D0_S_HSST"], "source": "LFPlan Ndf-CotH-CotO: Mast 14 - 15"},
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897070#11092#240#D0_S_HSST", "94247204#376665#240#D0_S_HSST"], "source": "Nutzerbestaetigung: Mast 15c - 17"},
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897071#853481#240#D0_S_HSST", "81897073#258081#240#D0_S_HSST"], "source": "Nutzerbestaetigung: Mast 15a - 15b"},
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897073#258081#240#D0_S_HSST", "84836743#893876#240#D0_S_HSPO"], "source": "Nutzerbestaetigung: Mast 15b - CotHa I"},
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["84836743#893876#240#D0_S_HSPO", "84836695#446613#240#D0_S_HSPO"], "source": "Nutzerbestaetigung: CotHa I - CotHa II"}
+  ]
+}

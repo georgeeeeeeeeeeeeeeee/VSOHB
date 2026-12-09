@@ -1,0 +1,23 @@
+﻿source_dwg,point_cad,phase,source_handle,mast_number_candidate,distance_to_mast_cad,nearby_phase_lines,status
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[585.8218153116811, 308.4473984674282]",L2,89,1,17.652,"[{""phase"": ""L2"", ""source_handles"": [""50A"", ""8F""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[555.8218153116801, 308.4473984674284]",L2,8A,,42.065,"[{""phase"": ""L2"", ""source_handles"": [""8F"", ""CE""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[575.8218153116801, 318.4473984674283]",L1,8B,1,19.936,"[{""phase"": ""L1"", ""source_handles"": [""50B"", ""91""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[565.8218153116801, 318.4473984674283]",L1,8C,,29.722,"[{""phase"": ""L1"", ""source_handles"": [""91"", ""D0""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[580.8218153116801, 313.4473984674283]",L3,8D,1,17.451,"[{""phase"": ""L3"", ""source_handles"": [""90"", ""D1""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[560.8218153116801, 313.4473984674284]",L3,8E,,35.727,"[{""phase"": ""L3"", ""source_handles"": [""90"", ""CF""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[514.3675418506313, 111.2723957698492]",,92,,26.095,"[{""phase"": ""L1"", ""source_handles"": [""3F7""]}, {""phase"": ""L2"", ""source_handles"": [""3F8""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[532.6481759677634, 144.717991379381]",,A0,18,18.055,"[{""phase"": ""L1"", ""source_handles"": [""3F7""]}, {""phase"": ""L2"", ""source_handles"": [""3F8""]}]",vertical_link_candidate
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[587.4297314403689, 184.8518658594639]",,2A5,15b,0.0,"[{""phase"": ""L2"", ""source_handles"": [""69""]}, {""phase"": ""L3"", ""source_handles"": [""D1""]}]",vertical_link_candidate
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[557.8759433237885, 219.7410887550691]",,3EE,,37.266,"[{""phase"": ""L2"", ""source_handles"": [""CE""]}, {""phase"": ""L3"", ""source_handles"": [""CF""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[563.4564433237886, 219.7410887550691]",,3F0,,31.689,"[{""phase"": ""L1"", ""source_handles"": [""D0""]}, {""phase"": ""L3"", ""source_handles"": [""CF""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[575.8782732196709, 163.2904072720111]",L1,3F4,16,19.84,"[{""phase"": ""L1"", ""source_handles"": [""3F7"", ""50B""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[580.8218153116801, 167.576172898963]",L2,3F5,16,16.96,"[{""phase"": ""L2"", ""source_handles"": [""3F8"", ""50A""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[585.8218153116801, 173.79720479299658]",L3,3F6,15b,11.171,"[{""phase"": ""L3"", ""source_handles"": [""3F9"", ""D1""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[560.7591509284222, 183.4236604333587]",L2,402,,26.709,"[{""phase"": ""L2"", ""source_handles"": [""B6"", ""CE""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[565.813953925676, 188.46062185394499]",L1,403,15b,21.915,"[{""phase"": ""L1"", ""source_handles"": [""B7"", ""D0""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[555.8727642464997, 178.4870368282683]",L3,404,,32.192,"[{""phase"": ""L3"", ""source_handles"": [""B5"", ""CF""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[584.0718153116801, 175.1147686636785]",,405,15b,10.3,"[{""phase"": ""L3"", ""source_handles"": [""3F6"", ""3F9"", ""D1""]}]",vertical_link_candidate
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[559.0718153116801, 175.3825631122764]",,406,,29.897,"[{""phase"": ""L2"", ""source_handles"": [""CE""]}, {""phase"": ""L3"", ""source_handles"": [""3F9""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[576.5563091546185, 321.4528929729227]",,51C,1,18.671,"[{""phase"": ""L1"", ""source_handles"": [""50B"", ""8B""]}, {""phase"": ""L3"", ""source_handles"": [""85""]}]",vertical_link_candidate
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[557.8760281203488, 321.4528929729226]",,51E,,37.297,"[{""phase"": ""L2"", ""source_handles"": [""CE""]}, {""phase"": ""L3"", ""source_handles"": [""CF""]}]",unassigned_marker
+input/LFPlan/Ndf-CotH-CotO_Stand 2025-02-10.dwg,"[563.4565281203488, 321.4528929729226]",,51F,,31.726,"[{""phase"": ""L1"", ""source_handles"": [""D0""]}, {""phase"": ""L3"", ""source_handles"": [""CF""]}]",unassigned_marker

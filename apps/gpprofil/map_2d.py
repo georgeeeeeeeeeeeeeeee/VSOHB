@@ -10,6 +10,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from pyproj import Transformer
 from scipy.spatial import cKDTree
+from apps.gpprofil.source_data import matching_uw_sequence
 
 
 _COORDINATE_TRANSFORMER = Transformer.from_crs(
@@ -22,6 +23,9 @@ _PROJECTED_TRANSFORMER = Transformer.from_crs(
     "EPSG:25833",
     always_xy=True,
 )
+_PHASE_COLORS = {"L1": "#ffff00", "L2": "#007f00", "L3": "#7c00a5"}
+
+
 def prepare_mast_points(masts: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     frame = masts.copy()
     frame.columns = frame.columns.astype(str).str.strip()
@@ -141,32 +145,98 @@ def _prepare_route_overlay(
         .str.strip()
         .str.casefold()
     )
-    matched = matched.dropna(subset=["_number", "_x", "_y", "_latitude", "_longitude"])
+    matched = matched.dropna(subset=["_x", "_y", "_latitude", "_longitude"])
 
     route_traces = {}
     segment_count = 0
+    branch_numbers = {
+        key: set(group.loc[group["_strand"].ne(""), "_number"])
+        & set(group.loc[group["_strand"].eq(""), "_number"])
+        for key, group in matched.groupby(["Stammleitung", "Trasse"], sort=False)
+    }
     for _, group in matched.groupby(["Stammleitung", "Trasse", "_strand"], sort=False):
         ordered = group.sort_values(["_number", "Mastnummer"])
         records = ordered.to_dict(orient="records")
-        for start, end in zip(records, records[1:]):
-            if end["_number"] - start["_number"] != 1:
-                continue
-            distance = ((end["_x"] - start["_x"]) ** 2 + (end["_y"] - start["_y"]) ** 2) ** 0.5
-            if distance > max_segment_length:
-                continue
+        group_trasse = str(records[0]["Trasse"]).strip()
+        group_stammleitung = str(records[0]["Stammleitung"]).strip()
+        group_route_name = group_trasse if group_trasse else group_stammleitung
+        group_route_key = group_route_name if group_route_name else "Unbenannte Trasse"
+        group_trace = route_traces.setdefault(
+            group_route_key,
+            {
+                "lat": [],
+                "lon": [],
+                "mast_numbers": [],
+                "mast_points": {},
+                "suppressed_edges": [],
+                "stammleitung": group_stammleitung,
+                "segments": 0,
+            },
+        )
+        group_trace["mast_points"].update({
+            str(record["Mastnummer"]).strip().casefold(): (
+                record["_latitude"], record["_longitude"]
+            )
+            for record in records
+        })
+        records = [record for record in records if pd.notna(record["_number"])]
+        path_records = []
 
-            trasse = str(start["Trasse"]).strip()
-            stammleitung = str(start["Stammleitung"]).strip()
+        def append_path():
+            if len(path_records) < 2:
+                return
+            trasse = str(path_records[0]["Trasse"]).strip()
+            stammleitung = str(path_records[0]["Stammleitung"]).strip()
             route_name = trasse if trasse else stammleitung
             route_key = route_name if route_name else "Unbenannte Trasse"
-            trace = route_traces.setdefault(route_key, {"lat": [], "lon": [], "segments": 0})
-            trace["lat"].extend([start["_latitude"], end["_latitude"], None])
-            trace["lon"].extend([start["_longitude"], end["_longitude"], None])
-            trace["segments"] += 1
+            trace = route_traces[route_key]
+            trace["lat"].extend([record["_latitude"] for record in path_records] + [None])
+            trace["lon"].extend([record["_longitude"] for record in path_records] + [None])
+            trace["mast_numbers"].extend([record["Mastnummer"] for record in path_records] + [None])
+            trace["segments"] += len(path_records) - 1
+            path_records.clear()
+
+        for start, end in zip(records, records[1:]):
+            distance = ((end["_x"] - start["_x"]) ** 2 + (end["_y"] - start["_y"]) ** 2) ** 0.5
+            branches = branch_numbers.get((start["Stammleitung"], start["Trasse"]), set())
+            near_branch = any(start["_number"] - 1 <= number <= end["_number"] + 1 for number in branches)
+            if end["_number"] - start["_number"] != 1 or distance > max_segment_length or near_branch:
+                if near_branch and end["_number"] - start["_number"] == 1 and distance <= max_segment_length:
+                    group_trace["suppressed_edges"].append((start["Mastnummer"], end["Mastnummer"]))
+                append_path()
+                continue
+            if path_records and path_records[-1][id_column] == start[id_column]:
+                path_records.append(end)
+            else:
+                append_path()
+                path_records.extend([start, end])
             segment_count += 1
+        append_path()
 
     route_options = sorted(route_traces, key=lambda value: value.casefold())
     return route_traces, route_options, labels, segment_count
+
+
+def _add_confirmed_route_edges(route_traces: dict, points: pd.DataFrame, maintenance: pd.DataFrame, edges: list[dict]) -> None:
+    id_column = "Objekt-ID im Quellsystem (EAM)"
+    if maintenance is None or id_column not in maintenance or id_column not in points:
+        return
+    located = points.drop_duplicates(id_column).set_index(id_column)
+    records = maintenance.drop_duplicates(id_column).set_index(id_column)
+    for edge in edges:
+        route = route_traces.get(edge.get("trasse"))
+        identifiers = edge.get("object_ids", [])
+        if route is None or len(identifiers) != 2 or any(identifier not in located.index or identifier not in records.index for identifier in identifiers):
+            continue
+        if any(str(records.loc[identifier, "Stammleitung"]).strip() != edge.get("stammleitung") for identifier in identifiers):
+            continue
+        names = [str(records.loc[identifier, "Mastnummer"]).strip() for identifier in identifiers]
+        coordinates = [(float(located.loc[identifier, "_latitude"]), float(located.loc[identifier, "_longitude"])) for identifier in identifiers]
+        route["lat"].extend([coordinates[0][0], coordinates[1][0], None])
+        route["lon"].extend([coordinates[0][1], coordinates[1][1], None])
+        route["mast_numbers"].extend(names + [None])
+        route["mast_points"].update({name.casefold(): point for name, point in zip(names, coordinates)})
+        route["segments"] += 1
 
 
 def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambiguity_distance=5.0):
@@ -176,10 +246,10 @@ def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambigui
 
     segments = []
     for route_name, trace in route_traces.items():
-        for index in range(0, len(trace["lat"]), 3):
+        for index in range(len(trace["lat"]) - 1):
             latitudes = trace["lat"][index:index + 2]
             longitudes = trace["lon"][index:index + 2]
-            if len(latitudes) != 2 or None in latitudes or None in longitudes:
+            if len(latitudes) != 2 or any(value is None for value in latitudes + longitudes):
                 continue
             east, north = _PROJECTED_TRANSFORMER.transform(longitudes, latitudes)
             start = np.array([east[0], north[0]])
@@ -226,6 +296,478 @@ def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambigui
     return {key: next(iter(names)) for key, names in candidates.items() if len(names) == 1}
 
 
+def _offset_polyline(
+    latitudes: list[float],
+    longitudes: list[float],
+    offset_m: float | list[float],
+) -> tuple[list[float], list[float]]:
+    if len(latitudes) < 2:
+        return list(latitudes), list(longitudes)
+    offsets = [float(offset_m)] * len(latitudes) if isinstance(offset_m, (int, float)) else offset_m
+    if len(offsets) != len(latitudes):
+        raise ValueError("Phasenoffset muss je Mastpunkt einen Abstand enthalten.")
+
+    offset_latitudes = []
+    offset_longitudes = []
+    for index, (latitude, longitude) in enumerate(zip(latitudes, longitudes)):
+        cos_latitude = np.cos(np.radians(latitude))
+        normals = []
+        for start_index, end_index in ((index - 1, index), (index, index + 1)):
+            if start_index < 0 or end_index >= len(latitudes):
+                continue
+            delta_x = (longitudes[end_index] - longitudes[start_index]) * cos_latitude * 111320
+            delta_y = (latitudes[end_index] - latitudes[start_index]) * 111320
+            length = np.hypot(delta_x, delta_y)
+            if length:
+                normals.append(np.array([-delta_y / length, delta_x / length]))
+
+        if not normals:
+            offset_latitudes.append(latitude)
+            offset_longitudes.append(longitude)
+            continue
+        if len(normals) == 1:
+            bisector = normals[0]
+            miter_scale = 1.0
+        else:
+            bisector = normals[0] + normals[1]
+            bisector_length = np.linalg.norm(bisector)
+            if bisector_length < 1e-9:
+                bisector = normals[0]
+                miter_scale = 1.0
+            else:
+                bisector /= bisector_length
+                projection = float(np.dot(bisector, normals[0]))
+                miter_scale = 1.0 / projection if projection > 1e-9 else 1.0
+
+        east_offset = bisector[0] * offsets[index] * miter_scale
+        north_offset = bisector[1] * offsets[index] * miter_scale
+        offset_latitudes.append(latitude + north_offset / 111320)
+        offset_longitudes.append(longitude + east_offset / (111320 * cos_latitude))
+    return offset_latitudes, offset_longitudes
+
+
+def _offset_route_trace(
+    trace: dict,
+    offset_m: float | list[float | None],
+) -> tuple[list[float | None], list[float | None]]:
+    output_latitudes = []
+    output_longitudes = []
+    path_latitudes = []
+    path_longitudes = []
+    path_offsets = []
+
+    def append_path():
+        if path_latitudes:
+            offsets = path_offsets if isinstance(offset_m, list) else offset_m
+            offset_latitudes, offset_longitudes = _offset_polyline(path_latitudes, path_longitudes, offsets)
+            output_latitudes.extend(offset_latitudes)
+            output_longitudes.extend(offset_longitudes)
+            path_latitudes.clear()
+            path_longitudes.clear()
+            path_offsets.clear()
+
+    for index, (latitude, longitude) in enumerate(zip(trace["lat"], trace["lon"])):
+        offset = offset_m[index] if isinstance(offset_m, list) else offset_m
+        if latitude is None or longitude is None or offset is None:
+            append_path()
+            output_latitudes.append(None)
+            output_longitudes.append(None)
+        else:
+            path_latitudes.append(latitude)
+            path_longitudes.append(longitude)
+            if isinstance(offset_m, list):
+                path_offsets.append(offset)
+    append_path()
+    return output_latitudes, output_longitudes
+
+
+def _normalized_plan_key(value: str) -> str:
+    normalized = "".join(character for character in value.casefold() if character.isalnum())
+    return re.sub(r"stand\d{8}$", "", normalized)
+
+
+def _load_phase_catalog(catalog_path: Path) -> dict:
+    if not catalog_path.is_file():
+        return {"plans": []}
+    try:
+        return json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"plans": []}
+
+
+def _phase_plan_for_route(trace: dict, route_name: str, catalog: dict) -> dict | None:
+    line_key = _normalized_plan_key(str(trace.get("stammleitung", "")))
+    route_key = _normalized_plan_key(route_name)
+    matches = []
+    for plan in catalog.get("plans", []):
+        if not matching_uw_sequence(Path(plan.get("source_dwg", "")).stem, str(trace.get("stammleitung", ""))):
+            continue
+        matching_routes = [
+            route for route in plan.get("routes", [])
+            if _normalized_plan_key(route.get("trasse", "")) == route_key
+        ]
+        if matching_routes:
+            matches.append(plan)
+    exact_matches = [
+        plan for plan in matches
+        if _normalized_plan_key(Path(plan.get("source_dwg", "")).stem) == line_key
+    ]
+    if exact_matches:
+        matches = exact_matches
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _phase_layouts_for_route(trace: dict, route_name: str, catalog: dict) -> dict:
+    plan = _phase_plan_for_route(trace, route_name, catalog)
+    if plan is None:
+        return {}
+    layouts = plan.get("phase_layouts", [])
+    if not layouts:
+        return {}
+    mast_numbers = {str(value).strip().casefold() for value in trace.get("mast_numbers", []) if value}
+    mapped = {
+        str(layout["mast_number"]).strip().casefold(): layout["system_groups"]
+        for layout in layouts
+        if str(layout.get("mast_number", "")).strip().casefold() in mast_numbers
+        and layout.get("system_groups")
+    }
+    anchors = []
+    for mast_number, groups in mapped.items():
+        match = re.match(r"\s*(\d+)(.*)", mast_number)
+        if match:
+            anchors.append((int(match.group(1)), match.group(2), mast_number, groups))
+    anchors.sort(key=lambda item: (item[1], item[0], item[2]))
+    trace_masts = trace.get("mast_numbers", [])
+    for first, second in zip(anchors, anchors[1:]):
+        first_number, first_strand, first_name, first_groups = first
+        second_number, second_strand, second_name, second_groups = second
+        gap = second_number - first_number
+        if first_strand != second_strand or not 1 < gap <= 5 or len(first_groups) != len(second_groups):
+            continue
+        same_orders = all(
+            first_group.get("phase_order") == second_group.get("phase_order")
+            for first_group, second_group in zip(first_groups, second_groups)
+        )
+        if not same_orders:
+            continue
+        for mast_number in trace_masts:
+            if mast_number is None:
+                continue
+            normalized = str(mast_number).strip().casefold()
+            if normalized in mapped:
+                continue
+            match = re.match(r"\s*(\d+)(.*)", normalized)
+            if not match or match.group(2) != first_strand:
+                continue
+            number = int(match.group(1))
+            if not first_number < number < second_number:
+                continue
+            fraction = (number - first_number) / gap
+            interpolated = []
+            for first_group, second_group in zip(first_groups, second_groups):
+                interpolated.append({
+                    "phase_order": first_group["phase_order"],
+                    "center_lateral_cad": (
+                        first_group["center_lateral_cad"]
+                        + fraction * (second_group["center_lateral_cad"] - first_group["center_lateral_cad"])
+                    ),
+                })
+            mapped[normalized] = interpolated
+    return mapped
+
+
+def _phase_edges_for_route(trace: dict, route_name: str, catalog: dict) -> dict[str, set[tuple[str, str]]]:
+    plan = _phase_plan_for_route(trace, route_name, catalog)
+    if plan is None:
+        return {}
+    normalized_route = _normalized_plan_key(route_name)
+    route_matches = [
+        edges for route, edges in plan.get("phase_edges_by_route", {}).items()
+        if _normalized_plan_key(route) == normalized_route
+    ]
+    if len(route_matches) != 1:
+        return {}
+    edges_by_phase = {phase: set() for phase in ("L1", "L2", "L3")}
+    point_names = set(trace.get("mast_points", {}))
+    branch_numbers = {
+        int(match.group(1))
+        for name in point_names
+        if (match := re.fullmatch(r"(\d+)([a-z]+)", name))
+        and match.group(1) in point_names
+    }
+    for edge in route_matches[0]:
+        mast_numbers = edge.get("mast_numbers", [])
+        if not edge.get("phases") or len(mast_numbers) != 2:
+            continue
+        edge_key = tuple(sorted(str(value).strip().casefold() for value in mast_numbers))
+        numbers = [re.match(r"\d+", value) for value in edge_key]
+        if any(match and any(abs(int(match.group()) - branch) <= 2 for branch in branch_numbers) for match in numbers):
+            continue
+        for phase in edge["phases"]:
+            if phase in edges_by_phase:
+                edges_by_phase[phase].add(edge_key)
+    return edges_by_phase
+
+
+def _expand_phase_edges_to_map_masts(
+    trace: dict,
+    edges_by_phase: dict[str, set[tuple[str, str]]],
+) -> dict[str, set[tuple[str, str]]]:
+    mast_numbers = trace.get("mast_numbers", [])
+    expanded = {phase: set() for phase in ("L1", "L2", "L3")}
+    for phase, edges in edges_by_phase.items():
+        for endpoint_a, endpoint_b in edges:
+            edge_indices = [
+                (index_a, index_b)
+                for index_a, value_a in enumerate(mast_numbers)
+                if value_a is not None and str(value_a).strip().casefold() == endpoint_a
+                for index_b, value_b in enumerate(mast_numbers)
+                if value_b is not None and str(value_b).strip().casefold() == endpoint_b
+            ]
+            edge_indices = [(a, b) for a, b in edge_indices if a != b]
+            if not edge_indices:
+                expanded[phase].add((endpoint_a, endpoint_b))
+                continue
+            first_index, last_index = min(edge_indices, key=lambda pair: abs(pair[1] - pair[0]))
+            if first_index > last_index:
+                first_index, last_index = last_index, first_index
+            if any(value is None for value in mast_numbers[first_index:last_index + 1]):
+                continue
+            segment = [str(value).strip().casefold() for value in mast_numbers[first_index:last_index + 1] if value is not None]
+            first_match = re.match(r"\s*(\d+)(.*)", segment[0]) if segment else None
+            last_match = re.match(r"\s*(\d+)(.*)", segment[-1]) if segment else None
+            if not first_match or not last_match or first_match.group(2) != last_match.group(2):
+                expanded[phase].add((endpoint_a, endpoint_b))
+                continue
+            parsed = [re.match(r"\s*(\d+)(.*)", mast) for mast in segment]
+            if any(match is None or match.group(2) != first_match.group(2) for match in parsed):
+                expanded[phase].add((endpoint_a, endpoint_b))
+                continue
+            sequence = [int(match.group(1)) for match in parsed]
+            step = 1 if sequence[-1] > sequence[0] else -1
+            if sequence != list(range(sequence[0], sequence[-1] + step, step)):
+                expanded[phase].add((endpoint_a, endpoint_b))
+                continue
+            expanded[phase].update(
+                tuple(sorted((left, right)))
+                for left, right in zip(segment, segment[1:])
+            )
+    return expanded
+
+
+def _phase_edge_paths(edges: set[tuple[str, str]]) -> list[list[str]]:
+    adjacency = {}
+    for first, second in edges:
+        adjacency.setdefault(first, set()).add(second)
+        adjacency.setdefault(second, set()).add(first)
+    used = set()
+
+    def walk(start: str, following: str) -> list[str]:
+        path = [start]
+        previous = start
+        current = following
+        while True:
+            path.append(current)
+            used.add(tuple(sorted((previous, current))))
+            if len(adjacency[current]) != 2:
+                break
+            continuations = [
+                node for node in adjacency[current]
+                if node != previous and tuple(sorted((current, node))) not in used
+            ]
+            if not continuations:
+                break
+            previous, current = current, continuations[0]
+        return path
+
+    paths = []
+    for node in sorted(adjacency):
+        if len(adjacency[node]) == 2:
+            continue
+        for neighbor in sorted(adjacency[node]):
+            if tuple(sorted((node, neighbor))) not in used:
+                paths.append(walk(node, neighbor))
+    for first, second in sorted(edges):
+        if tuple(sorted((first, second))) not in used:
+            paths.append(walk(first, second))
+    def mast_key(value):
+        match = re.fullmatch(r"(\d+)(.*)", value)
+        return (int(match.group(1)), match.group(2)) if match else (10**9, value)
+
+    return [list(reversed(path)) if mast_key(path[0]) > mast_key(path[-1]) else path for path in paths]
+
+
+def _phase_assignment_report(route_traces: dict, catalog: dict) -> pd.DataFrame:
+    rows = []
+    for route_name, trace in route_traces.items():
+        plan = _phase_plan_for_route(trace, route_name, catalog)
+        edges = _expand_phase_edges_to_map_masts(trace, _phase_edges_for_route(trace, route_name, catalog))
+        layouts = _phase_layouts_for_route(trace, route_name, catalog)
+        displayed = {
+            tuple(sorted((str(first).strip().casefold(), str(second).strip().casefold())))
+            for first, second in zip(trace.get("mast_numbers", []), trace.get("mast_numbers", [])[1:])
+            if first is not None and second is not None
+        }
+        for first, second in trace.get("suppressed_edges", []):
+            if tuple(sorted((str(first).strip().casefold(), str(second).strip().casefold()))) in displayed:
+                continue
+            rows.append({
+                "Stammleitung": trace.get("stammleitung", ""), "Trasse": route_name,
+                "Mast_von": first, "Mast_bis": second,
+                "Status": "Trassenverbindung am Abzweig ungeklaert",
+                "Fehlende_Phase": "L1, L2, L3", "Fehlende_Mastlage": "",
+                "LFPlan": plan.get("source_dwg", "") if plan else "",
+            })
+        for first, second in zip(trace.get("mast_numbers", []), trace.get("mast_numbers", [])[1:]):
+            if first is None or second is None:
+                continue
+            names = [str(value).strip().casefold() for value in (first, second)]
+            edge = tuple(sorted(names))
+            missing_phases = [phase for phase in _PHASE_COLORS if edge not in edges[phase]]
+            missing_layouts = [name for name in names if len(layouts.get(name, [])) != 2 or any(
+                sorted(group.get("phase_order", [])) != ["L1", "L2", "L3"]
+                for group in layouts.get(name, [])[:2]
+            )]
+            if plan is None:
+                status = "kein eindeutig zugeordneter LFPlan"
+            elif not plan.get("dxf_path") and not plan.get("phase_lines"):
+                status = "LFPlan nicht exportiert"
+            elif missing_phases:
+                status = "Phasenkante fehlt"
+            elif missing_layouts:
+                status = "Phasenlage unvollstaendig"
+            else:
+                status = "automatisch zugeordnet, ungeprueft"
+            rows.append({
+                "Stammleitung": trace.get("stammleitung", ""),
+                "Trasse": route_name,
+                "Mast_von": first,
+                "Mast_bis": second,
+                "Status": status,
+                "Fehlende_Phase": ", ".join(missing_phases),
+                "Fehlende_Mastlage": ", ".join(missing_layouts),
+                "LFPlan": plan.get("source_dwg", "") if plan else "",
+            })
+    return pd.DataFrame(rows, columns=["Stammleitung", "Trasse", "Mast_von", "Mast_bis", "Status", "Fehlende_Phase", "Fehlende_Mastlage", "LFPlan"])
+
+
+def _trace_from_phase_edges(trace: dict, edges: set[tuple[str, str]]) -> dict:
+    latitudes = []
+    longitudes = []
+    mast_numbers = []
+    segment_count = 0
+    mast_points = trace.get("mast_points", {})
+    for path in _phase_edge_paths(edges):
+        path_lat = []
+        path_lon = []
+        path_masts = []
+
+        def append_path():
+            nonlocal segment_count
+            if len(path_lat) < 2:
+                path_lat.clear()
+                path_lon.clear()
+                path_masts.clear()
+                return
+            latitudes.extend(path_lat + [None])
+            longitudes.extend(path_lon + [None])
+            mast_numbers.extend(path_masts + [None])
+            segment_count += len(path_lat) - 1
+            path_lat.clear()
+            path_lon.clear()
+            path_masts.clear()
+
+        for mast_number in path:
+            point = mast_points.get(mast_number)
+            if point is None:
+                append_path()
+                continue
+            path_lat.append(point[0])
+            path_lon.append(point[1])
+            path_masts.append(mast_number)
+        append_path()
+    return {
+        "lat": latitudes,
+        "lon": longitudes,
+        "mast_numbers": mast_numbers,
+        "mast_points": mast_points,
+        "stammleitung": trace.get("stammleitung", ""),
+        "segments": segment_count,
+    }
+
+
+def _vertical_link_traces(
+    trace: dict,
+    plan: dict | None,
+) -> tuple[list[float | None], list[float | None], list[str | None]]:
+    if plan is None:
+        return [], [], []
+    latitudes = []
+    longitudes = []
+    hover = []
+    mast_numbers = trace.get("mast_numbers", [])
+    for link in plan.get("vertical_link_candidates", []):
+        mast_number = str(link.get("mast_number_candidate", "")).strip().casefold()
+        if not mast_number or link.get("status") != "vertical_link_candidate":
+            continue
+        phases = [item.get("phase") for item in link.get("nearby_phases", []) if item.get("phase") in {"L1", "L2", "L3"}]
+        if not phases:
+            continue
+        for index, value in enumerate(mast_numbers):
+            if value is None or str(value).strip().casefold() != mast_number:
+                continue
+            label = f"Steilverbindung {', '.join(phases)} · Mast {value} (LFP-Kandidat)"
+            latitudes.append(trace["lat"][index])
+            longitudes.append(trace["lon"][index])
+            hover.append(label)
+    return latitudes, longitudes, hover
+
+
+def _phase_offsets_for_trace(
+    trace: dict,
+    layouts: dict,
+    phase: str,
+    side: str,
+    allowed_edges: set[tuple[str, str]] | dict[str, set[tuple[str, str]]] | None = None,
+    base_offset_m: float = 6.0,
+    phase_spacing_m: float = 3.0,
+) -> list[float | None]:
+    offsets = []
+    group_index = 1 if side == "A" else 0
+    side_sign = 1.0 if side == "A" else -1.0
+    for mast_number in trace.get("mast_numbers", []):
+        if mast_number is None:
+            offsets.append(None)
+            continue
+        groups = layouts.get(str(mast_number).strip().casefold(), [])
+        if len(groups) != 2:
+            offsets.append(None)
+            continue
+        group = groups[group_index]
+        order = group.get("phase_order", [])
+        if phase not in order or len(order) != 3:
+            offsets.append(None)
+            continue
+        phase_rank = order.index(phase) - 1
+        offsets.append(side_sign * base_offset_m + phase_rank * phase_spacing_m)
+    if allowed_edges is not None:
+        supported_indices = set()
+        phase_edges = allowed_edges.get(phase, set()) if isinstance(allowed_edges, dict) else allowed_edges
+        mast_numbers = trace.get("mast_numbers", [])
+        for index, (first, second) in enumerate(zip(mast_numbers, mast_numbers[1:])):
+            if first is None or second is None:
+                continue
+            edge = tuple(sorted((str(first).strip().casefold(), str(second).strip().casefold())))
+            if edge in phase_edges:
+                supported_indices.update((index, index + 1))
+        for index, mast_number in enumerate(mast_numbers):
+            if mast_number is None or index not in supported_indices:
+                offsets[index] = None
+    return offsets
+
+
 def create_mast_map(
     masts: pd.DataFrame,
     output_path: Path,
@@ -234,6 +776,7 @@ def create_mast_map(
     lines380: pd.DataFrame | None = None,
     open_browser: bool = True,
     systems: pd.DataFrame | None = None,
+    phase_catalog_path: Path | None = None,
 ) -> dict:
     points, skipped = prepare_mast_points(masts)
     if points.empty:
@@ -318,8 +861,30 @@ def create_mast_map(
         points,
         maintenance,
     )
-    system_matches = _match_systems_to_segments(route_traces, systems)
-
+    topology_path = Path(__file__).parent / "input" / "LFPlan_topologie_bestaetigt.json"
+    if topology_path.is_file():
+        topology = json.loads(topology_path.read_text(encoding="utf-8"))
+        _add_confirmed_route_edges(route_traces, points, maintenance, topology.get("edges", []))
+    geographic_route_traces = route_traces
+    phase_catalog_path = phase_catalog_path or Path(__file__).parent / "output" / "LFPlan_Katalog.json"
+    phase_catalog = _load_phase_catalog(phase_catalog_path)
+    phase_route_traces = {}
+    phase_edges_by_route = {}
+    for route_name, trace_data in geographic_route_traces.items():
+        phase_edges = _phase_edges_for_route(trace_data, route_name, phase_catalog)
+        if not any(phase_edges.values()):
+            continue
+        phase_edges = _expand_phase_edges_to_map_masts(trace_data, phase_edges)
+        combined_edges = set().union(*phase_edges.values())
+        phase_trace = _trace_from_phase_edges(trace_data, combined_edges)
+        if phase_trace["segments"]:
+            phase_route_traces[route_name] = phase_trace
+            phase_edges_by_route[route_name] = phase_edges
+    display_route_traces = geographic_route_traces
+    line_count = sum(trace["segments"] for trace in display_route_traces.values())
+    system_matches = _match_systems_to_segments(display_route_traces, systems)
+    assignment_report = _phase_assignment_report(geographic_route_traces, phase_catalog)
+    assignment_counts = assignment_report["Status"].value_counts().to_dict()
     center_lat = float(points["_latitude"].median())
     center_lon = float(points["_longitude"].median())
     lat_span = float(points["_latitude"].max() - points["_latitude"].min())
@@ -346,6 +911,9 @@ def create_mast_map(
         map_status.append(f"{line_count:,} Linienabschnitte".replace(",", "."))
     if system_matches:
         map_status.append(f"{len(system_matches):,} Systemlagen geschätzt".replace(",", "."))
+    if display_route_traces:
+        assigned = assignment_counts.get("automatisch zugeordnet, ungeprueft", 0)
+        map_status.append(f"LFP ungeprüft: {assigned}/{len(assignment_report)} Mastfelder; Details in Zuordnungs-CSV")
     if skipped:
         map_status.append(f"{skipped} Mastdatensatz ohne Koordinaten")
     map_annotations = []
@@ -364,9 +932,9 @@ def create_mast_map(
         })
 
     route_trace_indices = {}
-    route_palette = ["#C66A43", "#7A5EA8", "#4E7E9C", "#9A7837", "#5D8A62", "#A05F78"]
-    for route_index, route_name in enumerate(sorted(route_traces, key=lambda value: value.casefold())):
-        trace_data = route_traces[route_name]
+    route_palette = ["#202428"]
+    for route_index, route_name in enumerate(sorted(display_route_traces, key=lambda value: value.casefold())):
+        trace_data = display_route_traces[route_name]
         route_trace_indices[route_name] = len(figure.data)
         figure.add_trace(
             go.Scattermap(
@@ -381,30 +949,54 @@ def create_mast_map(
             )
         )
     system_trace_indices = []
-    for route_name, trace_data in sorted(route_traces.items(), key=lambda item: item[0].casefold()):
-        for phase, offset_m, color in [("L1", 3.0, "#e5c158"), ("L2", 6.0, "#4caf50"), ("L3", 9.0, "#8a5cf5")]:
+    vertical_link_trace_indices = []
+    for route_name, trace_data in sorted(phase_route_traces.items(), key=lambda item: item[0].casefold()):
+        route_layouts = _phase_layouts_for_route(geographic_route_traces[route_name], route_name, phase_catalog)
+        for phase, color in _PHASE_COLORS.items():
+            phase_trace = _trace_from_phase_edges(trace_data, phase_edges_by_route[route_name][phase])
             for side in ["A", "B"]:
+                offsets = _phase_offsets_for_trace(
+                    phase_trace,
+                    route_layouts,
+                    phase,
+                    side,
+                )
+                phase_lat, phase_lon = _offset_route_trace(phase_trace, offsets)
+                if not any(first is not None and second is not None for first, second in zip(phase_lat, phase_lat[1:])):
+                    continue
                 system_trace_indices.append({
                     "index": len(figure.data),
                     "route": route_name,
                     "side": side,
                     "phase": phase,
-                    "offset": offset_m,
-                    "lat": trace_data["lat"],
-                    "lon": trace_data["lon"],
                 })
-                hover = f"<b>{escape(route_name)}</b><br>System {side} — Phase {phase} ({offset_m}m ab Mastmitte)"
+                hover = f"<b>{escape(route_name)}</b><br>System {side} — Phase {phase} (LFP-Modell)"
                 figure.add_trace(go.Scattermap(
-                    lat=trace_data["lat"],
-                    lon=trace_data["lon"],
+                    lat=phase_lat,
+                    lon=phase_lon,
                     mode="lines",
                     line={"width": 2.0, "color": color},
-                    hovertext=[hover] * len(trace_data["lat"]),
+                    hovertext=[hover] * len(phase_trace["lat"]),
                     hovertemplate="%{hovertext}<extra></extra>",
                     name=f"{route_name} - Sys {side} - {phase}",
                     visible=False,
                     showlegend=False,
                 ))
+        plan = _phase_plan_for_route(trace_data, route_name, phase_catalog)
+        link_lat, link_lon, link_hover = _vertical_link_traces(trace_data, plan)
+        if link_lat:
+            vertical_link_trace_indices.append({"index": len(figure.data), "route": route_name})
+            figure.add_trace(go.Scattermap(
+                lat=link_lat,
+                lon=link_lon,
+                mode="markers",
+                marker={"size": 7, "color": "#f3d45c", "opacity": 1.0},
+                hovertext=link_hover,
+                hovertemplate="%{hovertext}<extra></extra>",
+                name=f"{route_name} - Steilverbindung (LFP-Kandidat)",
+                visible=False,
+                showlegend=False,
+            ))
     lat380, lon380 = [], []
     substation_coords_380 = {
         "Prl": (51.4884, 13.7765),
@@ -479,13 +1071,14 @@ def create_mast_map(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    mast_trace_index = len(route_trace_indices) + len(system_trace_indices) + len(open380_trace_indices)
+    mast_trace_index = len(figure.data) - 1
     label_script = f"""
     const graph = document.getElementById('{{plot_id}}');
     const mastNumbers = {json.dumps(mast_numbers, ensure_ascii=True)};
     const routeNames = {json.dumps(route_options, ensure_ascii=True)};
     const routeTraceIndices = {json.dumps(route_trace_indices, ensure_ascii=True)};
     const systemTraces = {json.dumps(system_trace_indices, ensure_ascii=True)};
+    const verticalLinkTraces = {json.dumps(vertical_link_trace_indices, ensure_ascii=True)};
     const mastTraceIndex = {mast_trace_index};
     const open380TraceIndices = {json.dumps(open380_trace_indices)};
     const routeStylePalette = {json.dumps(route_palette, ensure_ascii=True)};
@@ -500,6 +1093,7 @@ def create_mast_map(
       #mitnetz-controls .control-row {{ display:flex; align-items:center; gap:9px; margin:8px 0; font-size:12px; }}
       #mitnetz-controls input[type=checkbox] {{ width:15px; height:15px; accent-color:#4c9e8d; }}
       #mitnetz-controls label {{ cursor:pointer; }}
+    #mitnetz-controls .phase-swatch {{ width:14px; height:3px; flex:none; }}
       #mitnetz-controls select {{ width:100%; height:34px; box-sizing:border-box; background:#20272c; color:#edf4f2;
         border:1px solid #3b494f; border-radius:4px; padding:0 8px; outline:none; margin-top:4px; }}
       #mitnetz-controls .control-group {{ border-top:1px solid #303a40; margin-top:11px; padding-top:9px; }}
@@ -515,9 +1109,11 @@ def create_mast_map(
       <h3>Ebenen</h3>
       <div class="control-row"><input id="show-masts" type="checkbox" checked><label for="show-masts">Masten</label></div>
       <div class="control-row"><input id="show-110" type="checkbox" checked><label for="show-110">110-kV-Trassen</label></div>
-      <div class="control-row"><input id="show-l1" type="checkbox"><label for="show-l1">Phasen L1 (3m)</label></div>
-      <div class="control-row"><input id="show-l2" type="checkbox"><label for="show-l2">Phasen L2 (6m)</label></div>
-      <div class="control-row"><input id="show-l3" type="checkbox"><label for="show-l3">Phasen L3 (9m)</label></div>
+    <div class="control-row"><input id="show-l1" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L1']}"></span><label for="show-l1">Phasen L1 (LFP)</label></div>
+    <div class="control-row"><input id="show-l2" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L2']}"></span><label for="show-l2">Phasen L2 (LFP)</label></div>
+    <div class="control-row"><input id="show-l3" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L3']}"></span><label for="show-l3">Phasen L3 (LFP)</label></div>
+    <div id="phase-status" role="status" style="font-size:11px;color:#bfcac7"></div>
+    <div class="control-row"><input id="show-phase-links" type="checkbox" checked><label for="show-phase-links">Steilverbindungen (LFP-Kandidaten)</label></div>
       <div class="control-row"><input id="show-380" type="checkbox"><label for="show-380">380-kV-Netz (Lokal)</label></div>
     <div id="status-380" role="status" style="font-size:11px;color:#bfcac7"></div>
     <div style="font-size:10px;color:#bfcac7">380 kV: © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener" style="color:#bfcac7">OpenStreetMap-Mitwirkende</a></div>
@@ -557,9 +1153,10 @@ def create_mast_map(
 
     const routeIndices = Object.values(routeTraceIndices);
     let show110 = true;
-    let showL1 = false;
-    let showL2 = false;
-    let showL3 = false;
+    let showL1 = true;
+    let showL2 = true;
+    let showL3 = true;
+    let showPhaseLinks = true;
     let show380 = false;
     let request380 = null;
     let cached380 = null;
@@ -569,7 +1166,27 @@ def create_mast_map(
             const visibility = Object.keys(routeTraceIndices).map(routeName =>
                 show110 && (!selected || selected === routeName));
             if (routeIndices.length) Plotly.restyle(graph, {{visible: visibility}}, routeIndices);
+            if (selected) fitSelectedRoute(selected);
             updateSystems();
+    }}
+
+    function fitSelectedRoute(routeName) {{
+        const trace = graph.data[routeTraceIndices[routeName]];
+        if (!trace) return;
+        const coordinates = trace.lat.map((latitude, index) => [latitude, trace.lon[index]])
+            .filter(point => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+        if (!coordinates.length) return;
+        const latitudes = coordinates.map(point => point[0]);
+        const longitudes = coordinates.map(point => point[1]);
+        const centerLat = (Math.min(...latitudes) + Math.max(...latitudes)) / 2;
+        const centerLon = (Math.min(...longitudes) + Math.max(...longitudes)) / 2;
+        const span = Math.max(
+            Math.max(...latitudes) - Math.min(...latitudes),
+            (Math.max(...longitudes) - Math.min(...longitudes)) * Math.cos(centerLat * Math.PI / 180),
+            0.001
+        );
+        const zoom = Math.min(13, Math.max(8, Math.log2(180 / span) - 1));
+        Plotly.relayout(graph, {{'map.center': {{lat: centerLat, lon: centerLon}}, 'map.zoom': zoom}});
     }}
 
     panel.querySelector('#show-110').addEventListener('change', event => {{
@@ -588,39 +1205,33 @@ def create_mast_map(
             showL3 = event.target.checked;
             updateSystems();
         }});
+        panel.querySelector('#show-phase-links').addEventListener('change', event => {{
+            showPhaseLinks = event.target.checked;
+            updateSystems();
+        }});
 
         function updateSystems() {{
             const zoom = Number(graph._fullLayout?.map?.zoom ?? 0);
             const selected = routeSelect.value;
-            const indices = [], visibility = [], latitudes = [], longitudes = [];
+            const available = systemTraces.some(trace => !selected || selected === trace.route);
+            panel.querySelector('#phase-status').textContent = !available
+                ? (selected ? 'Für diese Trasse sind keine Phasen zugeordnet.' : 'Keine Phasen zugeordnet.')
+                : zoom < 13 ? 'Phasen ab Zoomstufe 13 sichtbar.' : '';
+            const indices = [], visibility = [];
             systemTraces.forEach(trace => {{
                 const phaseActive = (trace.phase === 'L1' && showL1) || (trace.phase === 'L2' && showL2) || (trace.phase === 'L3' && showL3);
                 const visible = show110 && phaseActive && zoom >= 13 && (!selected || selected === trace.route);
-                const outLat = [], outLon = [];
-                const rawLat = trace.lat, rawLon = trace.lon;
-                let subLat = [], subLon = [];
-                for (let i = 0; i < rawLat.length; i++) {{
-                    if (rawLat[i] === null || rawLon[i] === null) {{
-                        if (subLat.length > 0) {{
-                            appendOffsetPolyline(subLat, subLon, trace.side === 'A' ? 1 : -1, trace.offset, outLat, outLon);
-                            subLat = []; subLon = [];
-                        }}
-                        outLat.push(null); outLon.push(null);
-                    }} else {{
-                        subLat.push(rawLat[i]);
-                        subLon.push(rawLon[i]);
-                    }}
-                }}
-                if (subLat.length > 0) {{
-                    appendOffsetPolyline(subLat, subLon, trace.side === 'A' ? 1 : -1, trace.offset, outLat, outLon);
-                }}
                 indices.push(trace.index);
                 visibility.push(visible);
-                latitudes.push(visible ? outLat : trace.lat);
-                longitudes.push(visible ? outLon : trace.lon);
             }});
             if (indices.length) {{
-                Plotly.restyle(graph, {{visible: visibility, lat: latitudes, lon: longitudes}}, indices);
+                Plotly.restyle(graph, {{visible: visibility}}, indices);
+            }}
+            const verticalLinkIndices = verticalLinkTraces.map(trace => trace.index);
+            const verticalLinkVisibility = verticalLinkTraces.map(trace =>
+                show110 && showPhaseLinks && zoom >= 13 && (!selected || selected === trace.route));
+            if (verticalLinkIndices.length) {{
+                Plotly.restyle(graph, {{visible: verticalLinkVisibility}}, verticalLinkIndices);
             }}
         }}
 
@@ -698,7 +1309,7 @@ def create_mast_map(
     panel.querySelector('#line-color-select').addEventListener('change', event => {{
       const uniform = event.target.value === 'uniform';
             const colors = routeIndices.map((_, position) =>
-                uniform ? '#E29A68' : routeStylePalette[position % routeStylePalette.length]);
+                uniform ? '#202428' : routeStylePalette[position % routeStylePalette.length]);
             if (routeIndices.length) Plotly.restyle(graph, {{'line.color': colors}}, routeIndices);
     }});
 
@@ -836,11 +1447,14 @@ def create_mast_map(
             return;
         }}
         {label_script}
+        updateSystems();
         updateMastLabels();
     }})();
     </script>
     """
     output_path.write_text(html.replace("</body>", initializer + "</body>"), encoding="utf-8")
+    report_path = output_path.with_name(output_path.stem + "_LFPlan_Zuordnung.csv")
+    assignment_report.to_csv(report_path, sep=";", index=False, encoding="utf-8-sig")
     if open_browser:
         webbrowser.open(output_path.resolve().as_uri())
 
@@ -850,4 +1464,6 @@ def create_mast_map(
         "line_segments": line_count,
         "system_segments": len(system_matches),
         "output_path": output_path,
+        "phase_assignment_report": report_path,
+        "phase_assignment_counts": assignment_counts,
     }

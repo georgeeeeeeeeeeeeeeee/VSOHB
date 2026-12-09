@@ -1,6 +1,27 @@
 from pathlib import Path
+import re
 
 import pandas as pd
+
+
+def matching_uw_sequence(plan_name: str, line_name: str) -> bool:
+    plan_name = re.sub(r"[ _-]*stand[ _.-]*\d{4}[-_.]\d{2}[-_.]\d{2}$", "", Path(plan_name).stem, flags=re.IGNORECASE)
+
+    def parts(value):
+        return ["".join(character for character in part.casefold() if character.isalnum())
+                for part in re.split(r"[-–—]", value) if part.strip()]
+
+    plan_parts = parts(plan_name)
+    line_parts = parts(line_name)
+    if plan_parts and plan_parts == line_parts:
+        return True
+    if len(plan_parts) < 2 or len(line_parts) < 2:
+        return False
+    if plan_parts[0] != line_parts[0] or plan_parts[-1] != line_parts[-1]:
+        return False
+    shorter, longer = sorted((plan_parts, line_parts), key=len)
+    remaining = iter(longer)
+    return all(any(part == candidate for candidate in remaining) for part in shorter)
 
 
 SOURCE_FILES = {

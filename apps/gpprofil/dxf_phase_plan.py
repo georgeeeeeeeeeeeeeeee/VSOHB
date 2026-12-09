@@ -2,6 +2,7 @@ import argparse
 from collections import Counter
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -63,6 +64,40 @@ def _geometry(library, feature):
         library.VSIFree(result)
 
 
+def _connection_marker(geometry: dict | None) -> dict | None:
+    if not geometry:
+        return None
+    geometry_type = geometry.get("type")
+    coordinates = geometry.get("coordinates") or []
+    if geometry_type == "Point" and len(coordinates) >= 2:
+        return {"kind": "point", "center": [float(coordinates[0]), float(coordinates[1])], "radius": 0.0}
+    if geometry_type == "MultiPoint":
+        points = [point[:2] for point in coordinates if len(point) >= 2]
+        if len(points) == 1:
+            return {"kind": "point", "center": [float(value) for value in points[0]], "radius": 0.0}
+        return None
+
+    if geometry_type == "Polygon" and coordinates:
+        coordinates = coordinates[0]
+    if geometry_type not in {"LineString", "Polygon"} or len(coordinates) < 9:
+        return None
+    if math.dist(coordinates[0][:2], coordinates[-1][:2]) > 1e-6:
+        return None
+
+    ring = coordinates[:-1]
+    center_x = sum(point[0] for point in ring) / len(ring)
+    center_y = sum(point[1] for point in ring) / len(ring)
+    radii = [math.hypot(point[0] - center_x, point[1] - center_y) for point in ring]
+    mean_radius = sum(radii) / len(radii)
+    if mean_radius <= 1e-6 or (max(radii) - min(radii)) / mean_radius > 0.12:
+        return None
+    return {
+        "kind": "circle",
+        "center": [center_x, center_y],
+        "radius": mean_radius,
+    }
+
+
 def read_phase_plan(path: Path) -> dict:
     path = Path(path).resolve()
     if path.suffix.casefold() != ".dxf" or not path.is_file():
@@ -73,6 +108,7 @@ def read_phase_plan(path: Path) -> dict:
         "source": str(path),
         "coordinate_system": "dxf_native_unverified",
         "phase_lines": [],
+        "connection_markers": [],
         "texts": [],
     }
     with os.add_dll_directory(str(library_path.parent)):
@@ -94,12 +130,14 @@ def read_phase_plan(path: Path) -> dict:
                         layer_name = _field(library, feature, "Layer")
                         text = _field(library, feature, "Text")
                         phase = _PHASE_LAYER.fullmatch(layer_name.strip())
-                        if not phase and not text.strip():
+                        geometry = _geometry(library, feature)
+                        marker = _connection_marker(geometry)
+                        if not phase and not text.strip() and marker is None:
                             continue
                         item = {
                             "layer": layer_name,
                             "handle": _field(library, feature, "EntityHandle"),
-                            "geometry": _geometry(library, feature),
+                            "geometry": geometry,
                         }
                         if phase:
                             item["phase"] = f"L{phase.group(1)}"
@@ -107,6 +145,8 @@ def read_phase_plan(path: Path) -> dict:
                             result["phase_lines"].append(item)
                         if text.strip():
                             result["texts"].append({**item, "text": text})
+                        if marker is not None:
+                            result["connection_markers"].append({**item, **marker, **({"phase": f"L{phase.group(1)}"} if phase else {})})
                     finally:
                         library.OGR_F_Destroy(feature)
             finally:
