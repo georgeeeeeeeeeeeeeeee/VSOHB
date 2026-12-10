@@ -519,6 +519,10 @@ def open_mitnetz_map():
             lines380=df_verbindungen380,
             systems=source_workbooks.get("Leitungssysteme"),
             phase_catalog_path=GPROFIL_OUTPUT_DIR / "LFPlan_Katalog_20261209.json",
+            model_connections=df_verbindungen,
+            model_knots=df_knoten,
+            model_load_profiles=df_lastgaenge,
+            pronet_lines=df_leitungen_pronet,
         )
         mitnetz_requested = False
         data_load_status.config(

@@ -4,6 +4,7 @@
 # ============================================================
 
 import re
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import base64
@@ -1206,6 +1207,7 @@ def plot_ebenenmodell_einspeisungen(
 
     import os
     import plotly.io as pio
+    import webbrowser
     from config import GPROFIL_ASSETS_DIR, GPROFIL_OUTPUT_DIR
 
     # Unterordner HTML erzeugen
@@ -1228,7 +1230,7 @@ def plot_ebenenmodell_einspeisungen(
         file=html_datei,
         include_plotlyjs=True,
         full_html=True,
-        auto_open=True
+        auto_open=False
     )
 
     # =========================================================
@@ -1401,4 +1403,4 @@ def plot_ebenenmodell_einspeisungen(
 
     print(f"HTML gespeichert: {html_datei}")
 
-    fig.show()
+    webbrowser.open(Path(html_datei).resolve().as_uri())

@@ -365,14 +365,14 @@ def plot_ebenenmodell_zeitstrahl(
         .reset_index(drop=True)
     )
 
-    from matplotlib import cm
+    from matplotlib import pyplot as plt
     from matplotlib.colors import to_hex
 
     anzahl_beseilungsfarben = len(typen_beseilung)
     # EXAKT dieselbe Beseilungs-Farbzuordnung wie in der Knotenkarte:
     # nach Tragfähigkeit MW aufsteigend sortieren und Turbo rückwärts
     # zuordnen: kleine Tragfähigkeit = rot, große = blau/violett.
-    cmap_beseilung = cm.get_cmap("turbo", anzahl_beseilungsfarben)
+    cmap_beseilung = plt.get_cmap("turbo", anzahl_beseilungsfarben)
     beseilungsfarben = {}
 
     for i, (_, r) in enumerate(typen_beseilung.iterrows()):
@@ -569,6 +569,10 @@ def plot_ebenenmodell_zeitstrahl(
 
         else:
 
+            zulaessiger_strom = pd.to_numeric(info['Izul_Last'], errors='coerce')
+            if pd.isna(zulaessiger_strom) or zulaessiger_strom <= 0:
+                zulaessiger_strom = np.nan
+
             hover = (
                 f"<b>Leitung: {leitung_name}</b><br>"
                 f"<b>{start} → {ziel}</b><br>"
@@ -593,7 +597,7 @@ def plot_ebenenmodell_zeitstrahl(
                             "LTG": str(info['LTG_Name']).strip() if 'LTG_Name' in info.index and pd.notna(info['LTG_Name']) else "",
                             "LTH": str(info['LTH_Name']).strip() if 'LTH_Name' in info.index and pd.notna(info['LTH_Name']) else ""
                         })).strip().casefold(), np.nan
-                    ) * 1e6 / (np.sqrt(3) * U110) / pd.to_numeric(info['Izul_Last'], errors='coerce') * 100
+                    ) * 1e6 / (np.sqrt(3) * U110) / zulaessiger_strom * 100
                 ):,.1f} %<br>"
                 f"Ice: {info['Ice']}<br>"
                 f"R1: {info['R1']}<br>"

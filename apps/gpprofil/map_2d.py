@@ -768,6 +768,137 @@ def _phase_offsets_for_trace(
     return offsets
 
 
+def _prepare_model_line_payload(
+    model_connections: pd.DataFrame | None,
+    model_load_profiles: pd.DataFrame | None,
+    pronet_lines: pd.DataFrame | None,
+) -> dict:
+    lines = []
+    if model_connections is None or model_connections.empty:
+        return {"lines": lines, "times": [], "profiles": {}}
+
+    connections = model_connections.copy()
+    connections.columns = connections.columns.str.strip()
+    if "Leitung" not in connections.columns:
+        return {"lines": lines, "times": [], "profiles": {}}
+
+    pronet = pronet_lines.copy() if pronet_lines is not None else pd.DataFrame()
+    if not pronet.empty:
+        pronet.columns = pronet.columns.str.strip()
+
+    type_rows = (
+        connections[["kleinstes Leiterseil", "Tragfaehigkeit MW", "Tragfaehigkeit A"]]
+        .drop_duplicates()
+            .sort_values(["Tragfaehigkeit MW", "Tragfaehigkeit A", "kleinstes Leiterseil"], kind="stable", na_position="last")
+        .reset_index(drop=True)
+        if {"kleinstes Leiterseil", "Tragfaehigkeit MW", "Tragfaehigkeit A"}.issubset(connections.columns)
+        else pd.DataFrame()
+    )
+    beseilungsfarben = {}
+    beseilungs_legende = []
+    if not type_rows.empty:
+        from matplotlib import pyplot as plt
+        from matplotlib.colors import to_hex
+        cmap = plt.get_cmap("turbo", len(type_rows))
+        for index, (_, row) in enumerate(type_rows.iterrows()):
+            seil = str(row["kleinstes Leiterseil"]).strip()
+            if seil.lower().startswith("unter"):
+                beseilungsfarben[seil] = "white"
+            else:
+                beseilungsfarben[seil] = to_hex(cmap(len(type_rows) - 1 - index))
+            beseilungs_legende.append({
+                "name": seil,
+                "farbe": beseilungsfarben[seil],
+                "mw": None if pd.isna(row["Tragfaehigkeit MW"]) else float(row["Tragfaehigkeit MW"]),
+                "amp": None if pd.isna(row["Tragfaehigkeit A"]) else float(row["Tragfaehigkeit A"]),
+            })
+
+    profile_values = {}
+    profile_times = []
+    if model_load_profiles is not None and not model_load_profiles.empty:
+        profiles = model_load_profiles.copy()
+        columns = ["Datum"]
+        for column in profiles.columns[1:]:
+            if isinstance(column, tuple):
+                columns.append(str(column[1]).strip())
+            else:
+                columns.append(str(column).strip())
+        profiles.columns = columns
+        profiles = profiles.loc[:, ~profiles.columns.duplicated()].iloc[1:].reset_index(drop=True)
+        profiles["Datum"] = pd.to_datetime(profiles["Datum"], dayfirst=True, errors="coerce")
+        profiles = profiles.loc[profiles["Datum"].notna()].reset_index(drop=True)
+        profile_times = [value.strftime("%d.%m.%Y %H:%M") for value in profiles["Datum"]]
+        for column in profiles.columns[1:]:
+            series = pd.to_numeric(profiles[column].astype(str).str.replace(",", ".", regex=False), errors="coerce")
+            profile_values[str(column).strip()] = [None if pd.isna(value) else float(value) for value in series]
+
+    for line_name in connections["Leitung"].dropna().astype(str).str.strip():
+        line_name = line_name.strip()
+        if not line_name:
+            continue
+        matching = connections.loc[connections["Leitung"].astype(str).str.strip() == line_name]
+        row = matching.iloc[0]
+        info = None
+        tid = row.get("LTH_TID", row.get("TID")) if hasattr(row, "get") else None
+        if not pronet.empty:
+            try:
+                tid_number = int(tid)
+                if "LTH_TID" in pronet.columns:
+                    candidates = pronet.loc[pd.to_numeric(pronet["LTH_TID"], errors="coerce") == tid_number]
+                    if not candidates.empty:
+                        info = candidates.iloc[0]
+            except (TypeError, ValueError):
+                pass
+            if info is None:
+                name_columns = [column for column in ("LTG_Name", "LTH_Name") if column in pronet.columns]
+                candidates = pronet.loc[pronet[name_columns].astype(str).apply(
+                    lambda values: any(str(value).strip().casefold() == line_name.casefold() for value in values),
+                    axis=1,
+                )] if name_columns else pd.DataFrame()
+                if not candidates.empty:
+                    info = candidates.iloc[0]
+
+        ltg = ""
+        lth = ""
+        properties = {}
+        if info is not None:
+            ltg = str(info.get("LTG_Name", "")).strip()
+            lth = str(info.get("LTH_Name", "")).strip()
+            for column in ("Ice", "R1", "X1", "R0", "X0", "Izul_Last", "Izul_Wind", "Trassierung", "CB", "CE"):
+                value = pd.to_numeric(pd.Series([info.get(column, np.nan)]), errors="coerce").iloc[0]
+                properties[column] = None if pd.isna(value) else float(value)
+        profile_name = next((name for name in (lth, ltg, line_name) if name and name in profile_values), "")
+        seiltyp = str(row.get("kleinstes Leiterseil", "")).strip()
+        tragfähigkeit_a = pd.to_numeric(pd.Series([row.get("Tragfaehigkeit A", np.nan)]), errors="coerce").iloc[0]
+        properties["beseilung"] = seiltyp or ""
+        properties["beseilung_farbe"] = beseilungsfarben.get(seiltyp, "white" if seiltyp.lower().startswith("unter") else "#8a949e")
+        tragfähigkeit_mw = pd.to_numeric(pd.Series([row.get("Tragfaehigkeit MW", np.nan)]), errors="coerce").iloc[0]
+        properties["Tragfaehigkeit A"] = None if pd.isna(tragfähigkeit_a) else float(tragfähigkeit_a)
+        properties["Tragfaehigkeit MW"] = None if pd.isna(tragfähigkeit_mw) else float(tragfähigkeit_mw)
+        values = profile_values.get(profile_name, [])
+        numeric_values = [abs(float(value)) for value in values if value is not None and np.isfinite(value)]
+        mean_amps = float(np.mean(numeric_values) * 1e6 / (np.sqrt(3) * 110000)) if numeric_values else None
+        izul = properties.get("Izul_Last")
+        properties["Auslastung Mittel 2025"] = mean_amps
+        properties["Relative Auslastung Mittel"] = (
+            mean_amps / izul * 100 if mean_amps is not None and izul not in (None, 0) else None
+        )
+        lines.append({
+            "name": line_name,
+            "LTG": ltg,
+            "LTH": lth,
+            "properties": properties,
+            "profile": profile_name,
+        })
+
+    return {
+        "lines": lines,
+        "times": profile_times,
+        "profiles": profile_values,
+        "beseilungsLegend": beseilungs_legende,
+    }
+
+
 def create_mast_map(
     masts: pd.DataFrame,
     output_path: Path,
@@ -777,6 +908,10 @@ def create_mast_map(
     open_browser: bool = True,
     systems: pd.DataFrame | None = None,
     phase_catalog_path: Path | None = None,
+    model_connections: pd.DataFrame | None = None,
+    model_knots: pd.DataFrame | None = None,
+    model_load_profiles: pd.DataFrame | None = None,
+    pronet_lines: pd.DataFrame | None = None,
 ) -> dict:
     points, skipped = prepare_mast_points(masts)
     if points.empty:
@@ -883,6 +1018,74 @@ def create_mast_map(
     display_route_traces = geographic_route_traces
     line_count = sum(trace["segments"] for trace in display_route_traces.values())
     system_matches = _match_systems_to_segments(display_route_traces, systems)
+    model_payload = _prepare_model_line_payload(model_connections, model_load_profiles, pronet_lines)
+
+    def _model_name_key(value: object) -> str:
+        return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
+
+    route_model_map = {}
+    model_segments = []
+    if model_connections is not None and model_knots is not None:
+        model_connections.columns = model_connections.columns.str.strip()
+        model_knots = model_knots.copy()
+        model_knots.columns = model_knots.columns.str.strip()
+        if {"UW / Knoten", "X", "Y"}.issubset(model_knots.columns):
+            knot_xy = model_knots.set_index("UW / Knoten")[["X", "Y"]].apply(pd.to_numeric, errors="coerce")
+            for _, connection in model_connections.iterrows():
+                line_name = str(connection.get("Leitung", "")).strip()
+                start = str(connection.get("Start", "")).strip()
+                end = str(connection.get("Ziel", "")).strip()
+                if not line_name or start not in knot_xy.index or end not in knot_xy.index:
+                    continue
+                start_xy = knot_xy.loc[start]
+                end_xy = knot_xy.loc[end]
+                if start_xy.isna().any() or end_xy.isna().any():
+                    continue
+                model_segments.append((line_name, np.array([float(start_xy["X"]), float(start_xy["Y"])]), np.array([float(end_xy["X"]), float(end_xy["Y"])])))
+
+    def _point_segment_distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> float:
+        segment = end - start
+        length_sq = float(np.dot(segment, segment))
+        if length_sq == 0:
+            return float(np.linalg.norm(point - start))
+        fraction = float(np.dot(point - start, segment) / length_sq)
+        fraction = max(0.0, min(1.0, fraction))
+        return float(np.linalg.norm(point - (start + fraction * segment)))
+
+    for route_name, trace_data in display_route_traces.items():
+        route_hints = [route_name, trace_data.get("stammleitung", "")]
+        route_hints = [_model_name_key(value) for value in route_hints if value]
+        for model_line in model_payload["lines"]:
+            line_hints = [
+                model_line["name"],
+                model_line["LTG"],
+                model_line["LTH"],
+            ]
+            line_hints = [_model_name_key(value) for value in line_hints if value]
+            if set(route_hints) & set(line_hints):
+                route_model_map[route_name] = model_line["name"]
+                break
+        if route_name in route_model_map:
+            continue
+
+        route_distances = []
+        latitudes = trace_data["lat"]
+        longitudes = trace_data["lon"]
+        for index in range(len(latitudes) - 1):
+            lat_a, lat_b = latitudes[index], latitudes[index + 1]
+            lon_a, lon_b = longitudes[index], longitudes[index + 1]
+            if any(value is None for value in (lat_a, lat_b, lon_a, lon_b)):
+                continue
+            east, north = _PROJECTED_TRANSFORMER.transform([lon_a, lon_b], [lat_a, lat_b])
+            route_midpoint = np.array([(east[0] + east[1]) / 2, (north[0] + north[1]) / 2])
+            for line_name, start_xy, end_xy in model_segments:
+                distance = _point_segment_distance(route_midpoint, start_xy, end_xy)
+                route_distances.append((distance, line_name))
+        if route_distances:
+            distance, line_name = min(route_distances, key=lambda item: item[0])
+            if distance <= 5000.0:
+                route_model_map[route_name] = line_name
+
     assignment_report = _phase_assignment_report(geographic_route_traces, phase_catalog)
     assignment_counts = assignment_report["Status"].value_counts().to_dict()
     center_lat = float(points["_latitude"].median())
@@ -932,22 +1135,138 @@ def create_mast_map(
         })
 
     route_trace_indices = {}
+    route_segment_model_map = {}
     route_palette = ["#202428"]
+
+    def _ascii_name(value: object) -> str:
+        text = str(value or "").casefold()
+        return re.sub(r"[^a-z0-9]+", "", text.replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "s"))
+
+    def _lines_from_system_name(system_name: str) -> list[dict]:
+        key = _ascii_name(system_name)
+        if not key:
+            return []
+        candidates = []
+        for model_line in model_payload["lines"]:
+            ltg_key = _ascii_name(model_line.get("LTG", ""))
+            if ltg_key and key == ltg_key:
+                candidates.append(model_line)
+        return candidates
+
+    def _line_for_route_segment(route_name: str, segment_index: int) -> dict | None:
+        system_names = {
+            system_matches.get((route_name, segment_index, side))
+            for side in ("A", "B")
+            if (route_name, segment_index, side) in system_matches
+        }
+        system_names.discard(None)
+
+        if not system_names:
+            nearby_systems = []
+            for (matched_route, matched_index, side), system_name in system_matches.items():
+                if matched_route == route_name:
+                    nearby_systems.append((abs(matched_index - segment_index), system_name))
+            nearby_systems.sort(key=lambda item: item[0])
+            if nearby_systems:
+                nearest_distance = nearby_systems[0][0]
+                system_names = {
+                    system_name
+                    for distance, system_name in nearby_systems
+                    if distance == nearest_distance
+                }
+        lines = []
+        for system_name in system_names:
+            lines.extend(_lines_from_system_name(str(system_name)))
+        unique = {line["name"]: line for line in lines}
+        if len(unique) == 1:
+            return next(iter(unique.values()))
+        if not unique:
+            return None
+
+        trace = display_route_traces.get(route_name, {})
+        mast_numbers = trace.get("mast_numbers", [])
+        endpoint_keys = set()
+        for index in (segment_index, segment_index + 1):
+            if index < len(mast_numbers):
+                mast_key = re.sub(r"[^0-9]", "", str(mast_numbers[index] or ""))
+                if mast_key:
+                    endpoint_keys.add(mast_key)
+        ltg_names = {_ascii_name(line.get("LTG", "")) for line in unique.values()}
+        if len(ltg_names) == 1:
+            return sorted(unique.values(), key=lambda line: line["name"])[0]
+
+        disambiguated = []
+        for line in unique.values():
+            lth = str(line.get("LTH", ""))
+            if any(re.search(rf"(?:^|[^0-9])M?{re.escape(mast_key)}(?:[^0-9]|$)", lth) for mast_key in endpoint_keys):
+                disambiguated.append(line)
+        unique_disambiguated = {line["name"]: line for line in disambiguated}
+        if len(unique_disambiguated) == 1:
+            return next(iter(unique_disambiguated.values()))
+        return None
+
     for route_index, route_name in enumerate(sorted(display_route_traces, key=lambda value: value.casefold())):
         trace_data = display_route_traces[route_name]
-        route_trace_indices[route_name] = len(figure.data)
-        figure.add_trace(
-            go.Scattermap(
-                lat=trace_data["lat"],
-                lon=trace_data["lon"],
-                mode="lines",
-                line={"width": 2.0, "color": route_palette[route_index % len(route_palette)]},
-                hovertext=[route_name] * len(trace_data["lat"]),
-                hovertemplate="<b>%{hovertext}</b><extra></extra>",
-                name=route_name,
-                showlegend=False,
+        latitudes = trace_data.get("lat", [])
+        longitudes = trace_data.get("lon", [])
+        mast_numbers = trace_data.get("mast_numbers", [])
+        segment_groups = []
+
+        group = None
+        for segment_index, (lat_a, lat_b) in enumerate(zip(latitudes, latitudes[1:])):
+            lon_a = longitudes[segment_index] if segment_index < len(longitudes) else None
+            lon_b = longitudes[segment_index + 1] if segment_index + 1 < len(longitudes) else None
+            if lat_a is None or lat_b is None or lon_a is None or lon_b is None:
+                if group:
+                    segment_groups.append(group)
+                    group = None
+                continue
+
+            mapped_model = _line_for_route_segment(route_name, segment_index)
+            mapped_model_name = mapped_model["name"] if mapped_model else ""
+            if group and group["model"] == mapped_model_name:
+                group["lat"].append(lat_b)
+                group["lon"].append(lon_b)
+            else:
+                if group:
+                    segment_groups.append(group)
+                hover_parts = [f"<b>{escape(route_name)}</b>"]
+                if mapped_model:
+                    hover_parts.append(f"Modellleitung: {escape(mapped_model_name)}")
+                    if mapped_model.get("LTG"):
+                        hover_parts.append(f"LTG: {escape(mapped_model['LTG'])}")
+                    if mapped_model.get("LTH"):
+                        hover_parts.append(f"LTH: {escape(mapped_model['LTH'])}")
+                else:
+                    hover_parts.append("Keine eindeutige Modellzuordnung")
+                group = {
+                    "model": mapped_model_name,
+                    "lat": [lat_a, lat_b],
+                    "lon": [lon_a, lon_b],
+                    "hover": "<br>".join(hover_parts),
+                }
+        if group:
+            segment_groups.append(group)
+
+        route_trace_indices[route_name] = []
+        for segment_group in segment_groups:
+            trace_index = len(figure.data)
+            route_trace_indices[route_name].append(trace_index)
+            route_segment_model_map[trace_index] = segment_group["model"]
+            if segment_group["model"]:
+                route_model_map[route_name] = segment_group["model"]
+            figure.add_trace(
+                go.Scattermap(
+                    lat=segment_group["lat"],
+                    lon=segment_group["lon"],
+                    mode="lines",
+                    line={"width": 3.5, "color": route_palette[route_index % len(route_palette)]},
+                    hovertext=[segment_group["hover"]] * len(segment_group["lat"]),
+                    hovertemplate="%{hovertext}<extra></extra>",
+                    name=route_name,
+                    showlegend=False,
+                )
             )
-        )
     system_trace_indices = []
     vertical_link_trace_indices = []
     for route_name, trace_data in sorted(phase_route_traces.items(), key=lambda item: item[0].casefold()):
@@ -1072,17 +1391,35 @@ def create_mast_map(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mast_trace_index = len(figure.data) - 1
+
+    mast_damage_arrays = {}
+    for column in (
+        "Zustand_Fundament",
+        "Zustand_Konstruktion_unten",
+        "Zustand_Isolation",
+        "Zustand_Konstruktion_oben",
+    ):
+        mast_damage_arrays[column] = []
+        for _, point_row in points.iterrows():
+            mast_id = str(point_row.get(id_column, "")).strip()
+            maintenance_row = maintenance_by_id.get(mast_id, {})
+            value = maintenance_row.get(column) if maintenance_row else None
+            mast_damage_arrays[column].append("" if value is None or pd.isna(value) else str(value).strip())
     label_script = f"""
     const graph = document.getElementById('{{plot_id}}');
     const mastNumbers = {json.dumps(mast_numbers, ensure_ascii=True)};
     const routeNames = {json.dumps(route_options, ensure_ascii=True)};
     const routeTraceIndices = {json.dumps(route_trace_indices, ensure_ascii=True)};
+    const routeSegmentModelMap = {json.dumps(route_segment_model_map, ensure_ascii=True)};
     const systemTraces = {json.dumps(system_trace_indices, ensure_ascii=True)};
     const verticalLinkTraces = {json.dumps(vertical_link_trace_indices, ensure_ascii=True)};
     const mastTraceIndex = {mast_trace_index};
+    const mastDamageArrays = {json.dumps(mast_damage_arrays, ensure_ascii=True)};
     const open380TraceIndices = {json.dumps(open380_trace_indices)};
     const routeStylePalette = {json.dumps(route_palette, ensure_ascii=True)};
     const basemapLayer = {json.dumps(basemap_layer, ensure_ascii=True)};
+    const modelLinePayload = {json.dumps(model_payload, ensure_ascii=True)};
+    const routeModelMap = {json.dumps(route_model_map, ensure_ascii=True)};
 
     const panelStyle = document.createElement('style');
     panelStyle.textContent = `
@@ -1097,6 +1434,10 @@ def create_mast_map(
     #mitnetz-controls .phase-swatch {{ width:14px; height:3px; flex:none; }}
       #mitnetz-controls select {{ width:100%; height:34px; box-sizing:border-box; background:#20272c; color:#edf4f2;
         border:1px solid #3b494f; border-radius:4px; padding:0 8px; outline:none; margin-top:4px; }}
+      #model-load-hover {{ position:absolute; z-index:30; display:none; width:280px; height:170px;
+        background:rgba(16,20,25,.98); color:#edf4f2; border:1px solid #3b494f; border-radius:6px;
+        box-shadow:0 10px 28px rgba(0,0,0,.32); padding:10px; pointer-events:none; }}
+      #model-load-hover svg {{ width:260px; height:120px; display:block; }}
       #mitnetz-controls .control-group {{ border-top:1px solid #303a40; margin-top:11px; padding-top:9px; }}
             #basemap-status {{ font-size:11px; line-height:1.4; color:#bfcac7; }}
             #basemap-retry {{ margin-top:7px; padding:5px 8px; color:#edf4f2; background:#304740;
@@ -1122,8 +1463,47 @@ def create_mast_map(
       <div class="control-group">
         <label for="route-select">Trasse auswählen</label>
         <select id="route-select"><option value="">Alle Trassen</option></select>
-        <label for="line-color-select" style="display:block;margin-top:10px">Linienfarbe</label>
-        <select id="line-color-select"><option value="route">Nach Trasse</option><option value="uniform">Einheitlich</option></select>
+        <div id="line-legend" style="margin-top:10px;display:none">
+          <div id="line-legend-title" style="font-size:11px;color:#bfcac7;margin-bottom:5px"></div>
+          <div id="line-legend-items"></div>
+        </div>
+        <label for="mast-damage-select" style="display:block;margin-top:10px">Masten einfärben nach</label>
+        <select id="mast-damage-select">
+          <option value="">Keine Mastzustandsfarbe</option>
+          <option value="Zustand_Fundament">Fundament</option>
+          <option value="Zustand_Konstruktion_unten">Konstruktion unten</option>
+          <option value="Zustand_Isolation">Isolation</option>
+          <option value="Zustand_Konstruktion_oben">Konstruktion oben</option>
+        </select>
+                <div id="mast-damage-legend" style="display:none;margin-top:6px;font-size:11px;color:#fff">
+                    <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#2ca25f"></span>Sk.0</div>
+                    <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#f1d400"></span>Sk.1</div>
+                    <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#ff8c00"></span>Sk.2</div>
+                    <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#d7191c"></span>Sk.3</div>
+        </div>
+        <label for="line-color-select" style="display:block;margin-top:10px">Leitung einfärben nach</label>
+        <select id="line-color-select">
+          <option value="route">Nach Trasse</option>
+          <option value="auslastung">Auslastung / Zeit</option>
+          <option value="beseilung">Beseilung</option>
+          <option value="Ice">Ice</option>
+          <option value="R1">R1</option>
+          <option value="X1">X1</option>
+          <option value="R0">R0</option>
+          <option value="X0">X0</option>
+          <option value="Izul_Last">Izul Last</option>
+          <option value="Izul_Wind">Izul Wind</option>
+          <option value="Auslastung Mittel 2025">Auslastung Mittel 2025</option>
+          <option value="Relative Auslastung Mittel">Relative Auslastung Mittel</option>
+          <option value="Trassierung">Trassierung [°C]</option>
+          <option value="CB">CB</option>
+          <option value="CE">CE</option>
+        </select>
+        <div style="display:flex;align-items:center;gap:7px;margin-top:8px">
+          <button id="model-play" type="button" style="width:34px;height:30px">▶</button>
+          <input id="model-time" type="range" min="0" max="0" value="0" style="flex:1">
+        </div>
+        <div id="model-time-label" style="font-size:11px;color:#bfcac7;margin-top:5px"></div>
             </div>
             <div class="control-group">
                 <div id="basemap-status" role="status">Hintergrundkarte wird geprüft …</div>
@@ -1131,6 +1511,9 @@ def create_mast_map(
       </div>`;
     graph.parentElement.appendChild(panel);
 
+    const loadHover = document.createElement('div');
+    loadHover.id = 'model-load-hover';
+    document.body.appendChild(loadHover);
         const basemapStatus = panel.querySelector('#basemap-status');
         const basemapRetry = panel.querySelector('#basemap-retry');
         function checkBasemap() {{
@@ -1153,7 +1536,14 @@ def create_mast_map(
       option.value = name; option.textContent = name; routeSelect.appendChild(option);
     }});
 
-    const routeIndices = Object.values(routeTraceIndices);
+    const modelTime = panel.querySelector('#model-time');
+    const modelTimeLabel = panel.querySelector('#model-time-label');
+    const modelPlay = panel.querySelector('#model-play');
+    modelTime.max = Math.max(0, modelLinePayload.times.length - 1);
+    if (modelLinePayload.times.length) modelTimeLabel.textContent = modelLinePayload.times[0];
+    let modelPlayTimer = null;
+
+    const routeIndices = Object.values(routeTraceIndices).flat();
     let show110 = true;
     let showL1 = true;
     let showL2 = true;
@@ -1169,15 +1559,19 @@ def create_mast_map(
 
     function applyRouteSelection() {{
       const selected = routeSelect.value;
-            const visibility = Object.keys(routeTraceIndices).map(routeName =>
-                show110 && (!selected || selected === routeName));
-            if (routeIndices.length) Plotly.restyle(graph, {{visible: visibility}}, routeIndices);
-            if (selected) fitSelectedRoute(selected);
-            updateSystems();
+      const zoom = Number(graph._fullLayout?.map?.zoom ?? 0);
+      const visibility = routeIndices.map(index => {{
+        const routeName = Object.keys(routeTraceIndices).find(name => routeTraceIndices[name].includes(index));
+        return show110 && zoom < 13 && (!selected || selected === routeName);
+      }});
+      if (routeIndices.length) Plotly.restyle(graph, {{visible: visibility}}, routeIndices);
+      if (selected) fitSelectedRoute(selected);
+      updateSystems();
     }}
 
     function fitSelectedRoute(routeName) {{
-        const trace = graph.data[routeTraceIndices[routeName]];
+        const traceIndices = routeTraceIndices[routeName] || [];
+        const trace = traceIndices.length ? graph.data[traceIndices[0]] : null;
         if (!trace) return;
         const coordinates = trace.lat.map((latitude, index) => [latitude, trace.lon[index]])
             .filter(point => Number.isFinite(point[0]) && Number.isFinite(point[1]));
@@ -1219,14 +1613,23 @@ def create_mast_map(
         function updateSystems() {{
             const zoom = Number(graph._fullLayout?.map?.zoom ?? 0);
             const selected = routeSelect.value;
-            const available = systemTraces.some(trace => !selected || selected === trace.route);
+            const modelMatchesRoute = () => true;
+            const routeVisibility = Object.keys(routeTraceIndices).map(routeName =>
+                show110 && zoom < 13
+                && (!selected || selected === routeName)
+                && modelMatchesRoute(routeName));
+            if (routeIndices.length) Plotly.restyle(graph, {{visible: routeVisibility}}, routeIndices);
+            const available = systemTraces.some(trace =>
+                (!selected || selected === trace.route) && modelMatchesRoute(trace.route));
             panel.querySelector('#phase-status').textContent = !available
                 ? (selected ? 'Für diese Trasse sind keine Phasen zugeordnet.' : 'Keine Phasen zugeordnet.')
                 : zoom < 13 ? 'Phasen ab Zoomstufe 13 sichtbar.' : '';
             const indices = [], visibility = [];
             systemTraces.forEach(trace => {{
                 const phaseActive = (trace.phase === 'L1' && showL1) || (trace.phase === 'L2' && showL2) || (trace.phase === 'L3' && showL3);
-                const visible = show110 && phaseActive && zoom >= 13 && (!selected || selected === trace.route);
+                const visible = show110 && phaseActive && zoom >= 13
+                    && (!selected || selected === trace.route)
+                    && modelMatchesRoute(trace.route);
                 indices.push(trace.index);
                 visibility.push(visible);
             }});
@@ -1235,7 +1638,9 @@ def create_mast_map(
             }}
             const verticalLinkIndices = verticalLinkTraces.map(trace => trace.index);
             const verticalLinkVisibility = verticalLinkTraces.map(trace =>
-                show110 && showPhaseLinks && zoom >= 13 && (!selected || selected === trace.route));
+                show110 && showPhaseLinks && zoom >= 13
+                && (!selected || selected === trace.route)
+                && modelMatchesRoute(trace.route));
             if (verticalLinkIndices.length) {{
                 Plotly.restyle(graph, {{visible: verticalLinkVisibility}}, verticalLinkIndices);
             }}
@@ -1312,11 +1717,222 @@ def create_mast_map(
             }}
         }});
 
-    panel.querySelector('#line-color-select').addEventListener('change', event => {{
-      const uniform = event.target.value === 'uniform';
-            const colors = routeIndices.map((_, position) =>
-                uniform ? '#202428' : routeStylePalette[position % routeStylePalette.length]);
-            if (routeIndices.length) Plotly.restyle(graph, {{'line.color': colors}}, routeIndices);
+    const auslastungsfarben = [
+      '#006400','#008000','#32CD32','#9ACD32','#FFFF00',
+      '#FFD700','#FFA500','#FF8C00','#FF4500','#FF2400','#FF0000'
+    ];
+
+    function auslastungFarbe(prozent) {{
+      if (prozent === null || prozent === undefined || !Number.isFinite(Number(prozent))) return '#808890';
+      const p = Math.max(0, Math.min(100, Number(prozent)));
+      return auslastungsfarben[Math.min(auslastungsfarben.length - 1, Math.floor(p / 10))];
+    }}
+
+    function quantileSteps(property) {{
+      const values = modelLinePayload.lines
+        .map(line => line.properties?.[property])
+        .filter(value => value !== null && value !== undefined && Number.isFinite(Number(value)))
+        .map(Number)
+        .sort((a,b) => a-b);
+      const steps = [];
+      for (let i=1;i<10;i++) steps.push(values[Math.min(values.length-1, Math.floor(i*(values.length-1)/10))]);
+      return steps;
+    }}
+
+    function propertyColor(value, property) {{
+            if (value === null || value === undefined || !Number.isFinite(Number(value))) return '#808890';
+      if (property === 'auslastung') return auslastungFarbe(Number(value));
+      if (property === 'beseilung') return '#808890';
+            if (property === 'Trassierung') {{
+                const temperature = Number(value);
+                if (temperature <= 40) return '#f1d400';
+                if (temperature <= 60) return '#ff8c00';
+                return '#d7191c';
+            }}
+      if (property === 'Auslastung Mittel 2025' || property === 'Relative Auslastung Mittel') {{
+        let step = 0;
+        (quantileSteps(property)).forEach(boundary => {{ if (Number(value) > boundary) step++; }});
+        return auslastungsfarben[Math.min(auslastungsfarben.length-1, step)];
+      }}
+      const steps = quantileSteps(property);
+      let step = 0;
+      steps.forEach(boundary => {{ if (Number(value) > boundary) step++; }});
+      const stufen = ['#4575b4','#74add1','#abd9e9','#e0f3f8','#ffffbf','#fee090','#fdae61','#f46d43','#d73027','#7b3294'];
+      return stufen[Math.min(stufen.length-1, step)];
+    }}
+
+    function applyModelLineStyling(timeIndex) {{
+      const property = panel.querySelector('#line-color-select').value;
+      const colors = routeIndices.map(index => {{
+        const modelName = routeSegmentModelMap[index] || '';
+        const line = modelLinePayload.lines.find(item => item.name === modelName);
+        if (!line) return property === 'route' ? routeStylePalette[routeIndices.indexOf(index) % routeStylePalette.length] : '#808890';
+        if (property === 'route') return '#202428';
+        if (property === 'beseilung') {{
+          if (!line.properties?.beseilung) return '#8a949e';
+          return line.properties.beseilung_farbe || '#8a949e';
+        }}
+        if (property === 'auslastung') {{
+          if (!line.profile) return '#808080';
+          const current = modelLinePayload.profiles[line.profile]?.[timeIndex];
+          const izul = line.properties?.Izul_Last;
+          if (current === null || current === undefined || !izul) return '#808080';
+          const amps = Math.abs(Number(current)) * 1e6 / (Math.sqrt(3) * 110000);
+          return propertyColor(amps / izul * 100, 'auslastung');
+        }}
+        return propertyColor(line.properties?.[property], property);
+      }});
+      if (routeIndices.length) Plotly.restyle(graph, {{'line.color': colors, 'line.width': 3.5}}, routeIndices);
+      updateLegend(property, timeIndex);
+    }}
+
+    function updateLegend(property, timeIndex) {{
+      const legend = panel.querySelector('#line-legend');
+      const title = panel.querySelector('#line-legend-title');
+      const items = panel.querySelector('#line-legend-items');
+      legend.style.display = 'block';
+      const propertyNames = {{
+        'auslastung': 'Auslastung / Zeit', 'beseilung': 'Beseilung / Tragfähigkeit',
+        'Ice': 'Ice', 'R1': 'R1', 'X1': 'X1', 'R0': 'R0', 'X0': 'X0',
+        'Izul_Last': 'Izul Last', 'Izul_Wind': 'Izul Wind',
+        'Auslastung Mittel 2025': 'Mittlere Auslastung',
+        'Relative Auslastung Mittel': 'Relative mittlere Auslastung',
+        'Trassierung': 'Trassierungstemperatur', 'CB': 'CB', 'CE': 'CE'
+      }};
+      title.textContent = propertyNames[property] || property;
+      items.innerHTML = '';
+      let entries = [];
+      if (property === 'auslastung') entries = auslastungsfarben.map((color, index) => [`${{index * 10}} %`, color]);
+            else if (property === 'beseilung') {{
+        const table = document.createElement('table');
+                table.style.cssText = 'width:100%;border-collapse:collapse;font-size:11px;color:#fff';
+                table.innerHTML = '<thead><tr style="color:#fff"><th></th><th style="text-align:left;color:#fff">Beseilung</th><th style="text-align:right;color:#fff">MW</th><th style="text-align:right;color:#fff">A</th></tr></thead>';
+        const tbody = document.createElement('tbody');
+                const types = (modelLinePayload.beseilungsLegend || []).slice().sort((a, b) =>
+                    (a.mw ?? Number.POSITIVE_INFINITY) - (b.mw ?? Number.POSITIVE_INFINITY)
+                    || (a.amp ?? Number.POSITIVE_INFINITY) - (b.amp ?? Number.POSITIVE_INFINITY)
+                    || a.name.localeCompare(b.name));
+                types.forEach(item => {{
+          const row = document.createElement('tr');
+                    row.style.color = '#fff';
+                    const swatchCell = document.createElement('td');
+                    swatchCell.style.width = '24px';
+                    const swatch = document.createElement('span');
+                    swatch.style.cssText = `display:inline-block;width:20px;height:4px;background:${{item.farbe}}`;
+                    swatchCell.appendChild(swatch);
+                    const nameCell = document.createElement('td');
+                    nameCell.style.color = '#fff';
+                    nameCell.textContent = item.name || '–';
+                    const mwCell = document.createElement('td');
+                    mwCell.style.cssText = 'text-align:right;color:#fff';
+                    mwCell.textContent = item.mw !== null && item.mw !== undefined ? Number(item.mw).toFixed(0) : '–';
+                    const ampCell = document.createElement('td');
+                    ampCell.style.cssText = 'text-align:right;color:#fff';
+                    ampCell.textContent = item.amp !== null && item.amp !== undefined ? Number(item.amp).toFixed(0) : '–';
+                    row.append(swatchCell, nameCell, mwCell, ampCell);
+          tbody.appendChild(row);
+        }});
+        table.appendChild(tbody);
+        items.appendChild(table);
+        return;
+      }}
+      else if (property === 'route') entries = [['Trasse','#202428']];
+            else if (property === 'Trassierung') entries = [
+                ['40 °C','#f1d400'],['60 °C','#ff8c00'],['80 °C','#d7191c']
+            ];
+      else entries = quantileSteps(property).map((boundary, index) => [`Stufe ${{index + 1}}: ${{boundary}}`, propertyColor(boundary, property)]);
+      entries.forEach(([label, color]) => {{
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:7px;font-size:11px;color:#dce5e2;margin:3px 0';
+        const swatch = document.createElement('span');
+        swatch.style.cssText = `width:22px;height:4px;background:${{color}};display:inline-block`;
+        row.appendChild(swatch); row.appendChild(document.createTextNode(label)); items.appendChild(row);
+      }});
+    }}
+
+    panel.querySelector('#line-color-select').addEventListener('change', () => {{
+      applyModelLineStyling(Number(modelTime.value));
+      applyRouteSelection();
+    }});
+
+    modelTime.addEventListener('input', () => {{
+      const index = Number(modelTime.value);
+      modelTimeLabel.textContent = modelLinePayload.times[index] || '';
+      applyModelLineStyling(index);
+    }});
+
+    function showAnnualProfile(routeName, traceIndex, mouseEvent) {{
+      const modelName = routeSegmentModelMap[traceIndex] || '';
+      const line = modelLinePayload.lines.find(item => item.name === modelName);
+      if (!line || !line.profile) {{ loadHover.style.display = 'none'; return; }}
+      const values = modelLinePayload.profiles[line.profile] || [];
+      const samples = values.filter(value => value !== null && value !== undefined && Number.isFinite(Number(value))).map(value => Number(value));
+      if (!samples.length) {{ loadHover.style.display = 'none'; return; }}
+      const width = 260, height = 120, left = 12, top = 20;
+      const min = Math.min(...samples), max = Math.max(...samples);
+      const span = max - min || 1;
+      const step = samples.length > 1 ? (width - left * 2) / (samples.length - 1) : 0;
+      const subsample = samples.length > 160 ? Math.ceil(samples.length / 160) : 1;
+      const points = samples.filter((_, index) => index % subsample === 0).map((value, index, array) => {{
+        const x = left + index * ((width - left * 2) / Math.max(1, array.length - 1));
+        const y = top + (max - value) / span * (height - top - 8);
+        return `${{x.toFixed(1)}},${{y.toFixed(1)}}`;
+      }}).join(' ');
+      loadHover.innerHTML = `<div style="font-size:12px;font-weight:600;margin-bottom:4px">${{line.name}} · Jahreslastgang</div>
+        <div style="font-size:10px;color:#bfcac7">${{line.profile}} · Min ${{min.toFixed(1)}} MW · Max ${{max.toFixed(1)}} MW</div>
+        <svg viewBox="0 0 ${{width}} ${{height}}"><polyline points="${{points}}" fill="none" stroke="#5fd0b3" stroke-width="2"/><line x1="${{left}}" y1="${{height-8}}" x2="${{width-left}}" y2="${{height-8}}" stroke="#4a5960"/></svg>`;
+      const event = mouseEvent?.event || mouseEvent;
+      const x = event?.clientX ?? 100;
+      const y = event?.clientY ?? 100;
+      loadHover.style.left = `${{Math.min(window.innerWidth - 300, x + 12)}}px`;
+      loadHover.style.top = `${{Math.min(window.innerHeight - 210, y + 12)}}px`;
+      loadHover.style.display = 'block';
+    }}
+
+    graph.on('plotly_hover', eventData => {{
+      const point = eventData.points?.[0];
+      if (!point) return;
+      const routeName = Object.keys(routeTraceIndices).find(name => routeTraceIndices[name].includes(point.curveNumber));
+      if (routeName) showAnnualProfile(routeName, point.curveNumber, eventData);
+    }});
+    graph.on('plotly_unhover', () => {{ loadHover.style.display = 'none'; }});
+
+    modelPlay.addEventListener('click', () => {{
+      if (modelPlayTimer) {{
+        clearInterval(modelPlayTimer); modelPlayTimer = null; modelPlay.textContent = '▶'; return;
+      }}
+      modelPlay.textContent = 'Ⅱ';
+      modelPlayTimer = setInterval(() => {{
+        if (modelTime.max <= 0) return;
+        modelTime.value = String((Number(modelTime.value) + 1) % (Number(modelTime.max) + 1));
+        modelTime.dispatchEvent(new Event('input'));
+      }}, 250);
+    }});
+
+    applyModelLineStyling(Number(modelTime.value));
+    applyRouteSelection();
+
+    const mastDamageSelect = panel.querySelector('#mast-damage-select');
+    const mastDamageLegend = panel.querySelector('#mast-damage-legend');
+
+    function damageColor(value) {{
+      const text = String(value || '').trim().toLowerCase().replaceAll(' ', '');
+      if (text === 'sk.0' || text === '0') return '#2ca25f';
+            if (text === 'sk.1' || text === '1') return '#f1d400';
+            if (text === 'sk.2' || text === '2') return '#ff8c00';
+      if (text === 'sk.3' || text === '3') return '#d7191c';
+      return '#808890';
+    }}
+
+    mastDamageSelect.addEventListener('change', event => {{
+      const column = event.target.value;
+      mastDamageLegend.style.display = column ? 'block' : 'none';
+      if (!column) {{
+        Plotly.restyle(graph, {{'marker.color': [['#183d49']]}}, [mastTraceIndex]);
+        return;
+      }}
+      const colors = (mastDamageArrays[column] || []).map(damageColor);
+      Plotly.restyle(graph, {{'marker.color': [colors]}}, [mastTraceIndex]);
     }});
 
     panel.querySelector('#show-masts').addEventListener('change', event => {{
@@ -1472,4 +2088,6 @@ def create_mast_map(
         "output_path": output_path,
         "phase_assignment_report": report_path,
         "phase_assignment_counts": assignment_counts,
+        "mapped_route_traces": sum(1 for value in route_segment_model_map.values() if value),
+        "unmapped_route_traces": sum(1 for value in route_segment_model_map.values() if not value),
     }
