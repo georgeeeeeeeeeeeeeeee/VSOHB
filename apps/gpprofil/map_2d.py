@@ -1,8 +1,13 @@
 from html import escape
+from collections import deque
+import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import warnings
 import webbrowser
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -10,6 +15,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 from pyproj import Transformer
 from scipy.spatial import cKDTree
+from apps.gpprofil.phase_plan_catalog import _conductor_review_rows, _read_missing_conductor_texts
 from apps.gpprofil.source_data import matching_uw_sequence
 
 
@@ -79,7 +85,12 @@ def _prepare_route_overlay(
     maintenance: pd.DataFrame | None,
     max_segment_length: float = 1000.0,
 ) -> tuple[dict, list[str], list[str], int]:
-    labels = [""] * len(points)
+    if "Nummer (*)" in points.columns:
+        source_numbers = points["Nummer (*)"].astype("string").str.strip()
+        source_numbers = source_numbers.mask(source_numbers.str.casefold().isin({"", "nan", "none", "<na>"})).fillna("")
+        labels = source_numbers.tolist()
+    else:
+        labels = [""] * len(points)
     route_traces = {}
     if maintenance is None or maintenance.empty:
         return route_traces, [], labels, 0
@@ -100,8 +111,8 @@ def _prepare_route_overlay(
     route_records = route_records.drop_duplicates(subset=id_column, keep="first")
     route_records = route_records[
         route_records["Mastnummer"].ne("")
-        & route_records["Stammleitung"].astype(str).str.strip().ne("")
-        & route_records["Trasse"].astype(str).str.strip().ne("")
+        & ~route_records["Stammleitung"].astype(str).str.strip().str.casefold().isin({"", "#nv", "nan", "none"})
+        & ~route_records["Trasse"].astype(str).str.strip().str.casefold().isin({"", "#nv", "nan", "none"})
     ]
 
     point_data = points[[id_column, "_latitude", "_longitude"]].copy()
@@ -131,7 +142,7 @@ def _prepare_route_overlay(
         .astype("string")
         .str.strip()
         .map(number_by_id)
-        .fillna("")
+        .fillna(pd.Series(labels, index=points.index))
         .astype(str)
         .tolist()
     )
@@ -168,17 +179,20 @@ def _prepare_route_overlay(
                 "lon": [],
                 "mast_numbers": [],
                 "mast_points": {},
+                "ambiguous_mast_numbers": set(),
+                "inferred_edges": set(),
                 "suppressed_edges": [],
                 "stammleitung": group_stammleitung,
                 "segments": 0,
             },
         )
-        group_trace["mast_points"].update({
-            str(record["Mastnummer"]).strip().casefold(): (
-                record["_latitude"], record["_longitude"]
-            )
-            for record in records
-        })
+        for record in records:
+            name = str(record["Mastnummer"]).strip().casefold()
+            point = (record["_latitude"], record["_longitude"])
+            if name in group_trace["mast_points"] and group_trace["mast_points"][name] != point:
+                group_trace["ambiguous_mast_numbers"].add(name)
+            else:
+                group_trace["mast_points"][name] = point
         records = [record for record in records if pd.notna(record["_number"])]
         path_records = []
 
@@ -232,6 +246,63 @@ def _add_confirmed_route_edges(route_traces: dict, points: pd.DataFrame, mainten
             continue
         names = [str(records.loc[identifier, "Mastnummer"]).strip() for identifier in identifiers]
         coordinates = [(float(located.loc[identifier, "_latitude"]), float(located.loc[identifier, "_longitude"])) for identifier in identifiers]
+        existing = {
+            frozenset(((float(lat_a), float(lon_a)), (float(lat_b), float(lon_b))))
+            for lat_a, lon_a, lat_b, lon_b in zip(route["lat"], route["lon"], route["lat"][1:], route["lon"][1:])
+            if all(value is not None for value in (lat_a, lon_a, lat_b, lon_b))
+        }
+        if frozenset(coordinates) in existing:
+            continue
+        route["lat"].extend([coordinates[0][0], coordinates[1][0], None])
+        route["lon"].extend([coordinates[0][1], coordinates[1][1], None])
+        route["mast_numbers"].extend(names + [None])
+        route["mast_points"].update({name.casefold(): point for name, point in zip(names, coordinates)})
+        route["segments"] += 1
+        if "ungeprueft" in str(edge.get("source", "")).casefold().replace("ü", "ue"):
+            key = tuple(sorted(name.casefold() for name in names))
+            route.setdefault("inferred_edges", set()).add(key)
+            route.setdefault("edge_sources", {})[key] = str(edge.get("source", ""))
+
+
+def _add_source_mast_edges(route_traces: dict, points: pd.DataFrame, maintenance: pd.DataFrame, edges: list[dict]) -> None:
+    id_column = "Objekt-ID im Quellsystem (EAM)"
+    if maintenance is None or any(column not in points for column in (id_column, "Nummer (*)", "X-Koordinate", "Y-Koordinate")):
+        return
+    if any(column not in maintenance for column in (id_column, "Stammleitung", "Trasse", "Mastnummer")):
+        return
+    anchors = points.drop_duplicates(id_column).set_index(id_column)
+    records = maintenance.drop_duplicates(id_column).set_index(id_column)
+    numbers = points["Nummer (*)"].astype("string").str.strip().str.casefold()
+    x_values = pd.to_numeric(points["X-Koordinate"], errors="coerce")
+    y_values = pd.to_numeric(points["Y-Koordinate"], errors="coerce")
+    for edge in edges:
+        route = route_traces.get(edge.get("trasse"))
+        anchor_id = edge.get("anchor_id")
+        source = edge.get("source_mast", {})
+        if route is None or anchor_id not in anchors.index or anchor_id not in records.index:
+            continue
+        record = records.loc[anchor_id]
+        if str(record["Stammleitung"]).strip() != edge.get("stammleitung") or str(record["Trasse"]).strip() != edge.get("trasse"):
+            continue
+        try:
+            source_x, source_y = float(source["x"]), float(source["y"])
+            number = str(source["nummer"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        candidates = points.loc[numbers.eq(number.casefold()) & (x_values - source_x).abs().le(1.0) & (y_values - source_y).abs().le(1.0)]
+        if len(candidates) != 1:
+            continue
+        mast = candidates.iloc[0]
+        anchor = anchors.loc[anchor_id]
+        coordinates = [(float(anchor["_latitude"]), float(anchor["_longitude"])), (float(mast["_latitude"]), float(mast["_longitude"]))]
+        existing = {
+            frozenset(((float(lat_a), float(lon_a)), (float(lat_b), float(lon_b))))
+            for lat_a, lon_a, lat_b, lon_b in zip(route["lat"], route["lon"], route["lat"][1:], route["lon"][1:])
+            if all(value is not None for value in (lat_a, lon_a, lat_b, lon_b))
+        }
+        if frozenset(coordinates) in existing:
+            continue
+        names = [str(record["Mastnummer"]).strip(), number]
         route["lat"].extend([coordinates[0][0], coordinates[1][0], None])
         route["lon"].extend([coordinates[0][1], coordinates[1][1], None])
         route["mast_numbers"].extend(names + [None])
@@ -239,7 +310,7 @@ def _add_confirmed_route_edges(route_traces: dict, points: pd.DataFrame, mainten
         route["segments"] += 1
 
 
-def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambiguity_distance=5.0):
+def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambiguity_distance=5.0, ambiguous_keys=None):
     required = {"Kurzname (*)", "Systemlage (*)", "X-Koordinate", "Y-Koordinate"}
     if systems is None or systems.empty or not required.issubset(systems.columns):
         return {}
@@ -251,6 +322,11 @@ def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambigui
             longitudes = trace["lon"][index:index + 2]
             if len(latitudes) != 2 or any(value is None for value in latitudes + longitudes):
                 continue
+            names = trace.get("mast_numbers", [])[index:index + 2]
+            if len(names) == 2 and all(name is not None for name in names):
+                edge_key = tuple(sorted(str(name).strip().casefold() for name in names))
+                if edge_key in trace.get("inferred_edges", set()):
+                    continue
             east, north = _PROJECTED_TRANSFORMER.transform(longitudes, latitudes)
             start = np.array([east[0], north[0]])
             end = np.array([east[1], north[1]])
@@ -264,11 +340,14 @@ def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambigui
     tree = cKDTree(midpoints)
     search_radius = max(segment[4] for segment in segments) / 2 + max_distance
     candidates = {}
+    uncertain = {}
     for _, row in systems.iterrows():
         name = row.get("Kurzname (*)")
         side = str(row.get("Systemlage (*)", "")).strip().casefold()
-        if pd.isna(name) or not str(name).strip() or side not in {"system a", "system b"}:
+        side_match = re.fullmatch(r"system\s+([a-z])", side)
+        if pd.isna(name) or not str(name).strip() or side_match is None:
             continue
+        side_name = side_match.group(1).upper()
         if "Freileitung/Kabel" in systems.columns and str(row["Freileitung/Kabel"]).strip().casefold() != "freileitung":
             continue
         x = pd.to_numeric(row.get("X-Koordinate"), errors="coerce")
@@ -281,19 +360,266 @@ def _match_systems_to_segments(route_traces, systems, max_distance=30.0, ambigui
             route_name, index, start, end, length = segments[segment_index]
             direction = end - start
             fraction = np.dot(position - start, direction) / (length * length)
-            if not 0.05 <= fraction <= 0.95:
-                continue
-            distance = np.linalg.norm(position - (start + fraction * direction))
+            distance = np.linalg.norm(position - (start + np.clip(fraction, 0.0, 1.0) * direction))
             if distance <= max_distance:
-                nearby.append((distance, route_name, index))
+                nearby.append((distance, route_name, index, fraction))
         nearby.sort()
-        if not nearby or (len(nearby) > 1 and nearby[1][0] - nearby[0][0] < ambiguity_distance):
+        if not nearby:
             continue
-        _, route_name, index = nearby[0]
-        key = (route_name, index, side[-1].upper())
+        if len(nearby) > 1 and nearby[1][0] - nearby[0][0] < ambiguity_distance:
+            for distance, route_name, index, fraction in nearby:
+                if distance - nearby[0][0] < ambiguity_distance:
+                    uncertain.setdefault((route_name, index, side_name), set()).add(str(name).strip())
+            continue
+        _, route_name, index, fraction = nearby[0]
+        if not 0.0 <= fraction <= 1.0:
+            uncertain.setdefault((route_name, index, side_name), set()).add(str(name).strip())
+            continue
+        key = (route_name, index, side_name)
         candidates.setdefault(key, set()).add(str(name).strip())
 
-    return {key: next(iter(names)) for key, names in candidates.items() if len(names) == 1}
+    resolved = {}
+    for key in candidates.keys() | uncertain.keys():
+        names = candidates.get(key, set())
+        weak_names = uncertain.get(key, set())
+        if len(names) == 1 and all(name.casefold() == next(iter(names)).casefold() for name in weak_names):
+            resolved[key] = next(iter(names))
+        elif ambiguous_keys is not None:
+            ambiguous_keys.add(key)
+    return resolved
+
+
+def _interpolate_system_matches(route_traces: dict, matches: dict, ambiguous_keys=None) -> dict:
+    resolved = dict(matches)
+    ambiguous_keys = ambiguous_keys or set()
+    for route_name, trace in route_traces.items():
+        latitudes = trace["lat"]
+        longitudes = trace["lon"]
+        sides = {"A", "B"} | {key[2] for key in matches if key[0] == route_name} | {key[2] for key in ambiguous_keys if key[0] == route_name}
+        for side in sorted(sides):
+            previous_index = None
+            previous_name = None
+            for index in range(len(latitudes) - 1):
+                if (route_name, index, side) in ambiguous_keys or any(value is None for value in (
+                    latitudes[index], latitudes[index + 1], longitudes[index], longitudes[index + 1]
+                )):
+                    previous_index = None
+                    previous_name = None
+                    continue
+                name = matches.get((route_name, index, side))
+                if name is None:
+                    continue
+                if previous_index is not None and name.strip().casefold() == previous_name.strip().casefold():
+                    for missing_index in range(previous_index + 1, index):
+                        resolved[(route_name, missing_index, side)] = previous_name
+                previous_index = index
+                previous_name = name
+    return resolved
+
+
+def _system_name_key(value) -> str:
+    text = str(value or "").casefold()
+    return re.sub(r"[^a-z0-9]+", "", text.replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "s"))
+
+
+def _model_for_system(system_name: str, mast_start, mast_end, model_lines: list[dict]) -> dict | None:
+    key = _system_name_key(system_name)
+    candidates = [line for line in model_lines if key and _system_name_key(line.get("LTG", "")) == key]
+    first = re.fullmatch(r"\d+", str(mast_start or "").strip())
+    second = re.fullmatch(r"\d+", str(mast_end or "").strip())
+    if not first or not second:
+        return None
+    mast_low, mast_high = sorted((int(first.group()), int(second.group())))
+    bounded = []
+    for line in candidates:
+        limits = re.fullmatch(r"\s*M\s*(\d+)\s*-\s*M\s*(\d+)\s*", line.get("LTH", ""), re.IGNORECASE)
+        if limits:
+            low, high = sorted((int(limits.group(1)), int(limits.group(2))))
+            if low <= mast_low and mast_high <= high:
+                bounded.append(line)
+    return bounded[0] if len(bounded) == 1 else None
+
+
+def _common_system_properties(model_lines: list[dict]) -> dict:
+    if not model_lines:
+        return {}
+    properties = [line.get("properties", {}) for line in model_lines]
+    common = {}
+    for key in set.intersection(*(set(values) for values in properties)):
+        values = [item[key] for item in properties]
+        if any(value is None or pd.isna(value) or (isinstance(value, str) and value.strip().casefold() in {"", "nan", "none", "<na>"}) for value in values):
+            continue
+        if all(value == values[0] for value in values[1:]):
+            common[key] = values[0]
+    return common
+
+
+def _system_consensus(system_features: list[dict], model_lines: list[dict]) -> dict:
+    model_lookup = {}
+    for line in model_lines:
+        model_lookup.setdefault(_system_name_key(line.get("LTG", "")), []).append(line)
+    result = {}
+    for feature in system_features:
+        name = feature["properties"].get("system", "")
+        if not name or name in result:
+            continue
+        candidates = model_lookup.get(_system_name_key(name), [])
+        if len(candidates) > 1:
+            common = _common_system_properties(candidates)
+            if common:
+                result[name] = {"properties": common, "candidate_count": len(candidates)}
+    return result
+
+
+def _plan_conductor_edges(route_traces: dict, rows: list[dict], conflicts: dict | None = None) -> dict:
+    graphs = {}
+    for route_name, trace in route_traces.items():
+        graph = {}
+        for first, second in zip(trace.get("mast_numbers", []), trace.get("mast_numbers", [])[1:]):
+            if first is None or second is None:
+                continue
+            first, second = str(first).strip().casefold(), str(second).strip().casefold()
+            if first == second:
+                continue
+            graph.setdefault(first, set()).add(second)
+            graph.setdefault(second, set()).add(first)
+        graphs[route_name] = graph
+
+    evidence = {}
+    for row in rows:
+        if row.get("Status") not in {"kandidat_ungeprueft", "kandidat_ohne_BL_ungeprueft", "kandidat_plan_mastbereich_ungeprueft"}:
+            continue
+        route = row.get("Trasse_Kandidat", "")
+        graph = graphs.get(route, {})
+        start, end = str(row.get("Mast_von", "")).strip().casefold(), str(row.get("Mast_bis", "")).strip().casefold()
+        if row.get("Status") == "kandidat_plan_mastbereich_ungeprueft":
+            if not start.isdecimal() or not end.isdecimal() or route not in route_traces:
+                continue
+            low, high = sorted((int(start), int(end)))
+            ambiguous = route_traces[route].get("ambiguous_mast_numbers", set())
+            inferred = route_traces[route].get("inferred_edges", set())
+            value = row.get("Leiterseil_Text", "").strip()
+            if not value:
+                continue
+            for first, neighbors in graph.items():
+                for second in neighbors:
+                    edge = tuple(sorted((first, second)))
+                    if first >= second or first in ambiguous or second in ambiguous or edge in inferred:
+                        continue
+                    if first.isdecimal() and second.isdecimal() and low <= int(first) <= high and low <= int(second) <= high:
+                        key = (route, *edge)
+                        evidence.setdefault(key, []).append({"value": value, "source": row.get("Quelle_DWG", ""),
+                                                            "bl": "", "status": row["Status"]})
+            continue
+        if start == "portal" and start not in graph:
+            portals = [name for name in graph if re.search(r"\bportal\b", name)]
+            start = portals[0] if len(portals) == 1 else start
+        if end == "portal" and end not in graph:
+            portals = [name for name in graph if re.search(r"\bportal\b", name)]
+            end = portals[0] if len(portals) == 1 else end
+        if start not in graph or end not in graph or start == end:
+            continue
+        ambiguous = route_traces[route].get("ambiguous_mast_numbers", set())
+        if start in ambiguous or end in ambiguous:
+            continue
+        def find_path(blocked=None):
+            previous = {start: None}
+            queue = deque([start])
+            while queue and end not in previous:
+                node = queue.popleft()
+                for neighbor in graph.get(node, set()):
+                    edge = tuple(sorted((node, neighbor)))
+                    if neighbor not in previous and edge != blocked:
+                        previous[neighbor] = node
+                        queue.append(neighbor)
+            if end not in previous:
+                return []
+            path = []
+            node = end
+            while node is not None:
+                path.append(node)
+                node = previous[node]
+            return list(reversed(path))
+        path = find_path()
+        if not path or any(node in ambiguous for node in path):
+            continue
+        path_edges = [tuple(sorted((first, second))) for first, second in zip(path, path[1:])]
+        if any(find_path(edge) for edge in path_edges):
+            continue
+        if any(edge in route_traces[route].get("inferred_edges", set()) for edge in path_edges):
+            continue
+        value = row.get("Leiterseil_Text", "").strip()
+        if not value:
+            continue
+        for first, second in path_edges:
+            key = (route, first, second)
+            evidence.setdefault(key, []).append({"value": value, "source": row.get("Quelle_DWG", ""),
+                                                "bl": row.get("BL_Kandidat", ""), "status": row["Status"]})
+    resolved = {}
+    for key, items in evidence.items():
+        if len({item["value"].strip().casefold() for item in items}) == 1:
+            resolved[key] = items
+        elif conflicts is not None:
+            conflicts[key] = items
+    return resolved
+
+
+def _maplibre_system_layers(route_traces: dict, matches: dict, ambiguous_keys: set, model_lines: list[dict]) -> tuple[dict, dict]:
+    resolved = _interpolate_system_matches(route_traces, matches, ambiguous_keys)
+    model_lookup = {}
+    for line in model_lines:
+        model_lookup.setdefault(_system_name_key(line.get("LTG", "")), []).append(line)
+    extra_sides = {}
+    for route_name, index, side in set(resolved) | ambiguous_keys:
+        if side not in {"A", "B"}:
+            extra_sides.setdefault((route_name, index), set()).add(side)
+    routes = []
+    systems = []
+    for route_name, trace in route_traces.items():
+        latitudes, longitudes = trace["lat"], trace["lon"]
+        mast_numbers = trace.get("mast_numbers", [])
+        for index in range(len(latitudes) - 1):
+            if any(value is None for value in (latitudes[index], latitudes[index + 1], longitudes[index], longitudes[index + 1])):
+                continue
+            start = str(mast_numbers[index] or "") if index < len(mast_numbers) else ""
+            end = str(mast_numbers[index + 1] or "") if index + 1 < len(mast_numbers) else ""
+            edge_key = tuple(sorted((start.strip().casefold(), end.strip().casefold())))
+            inferred = edge_key in trace.get("inferred_edges", set())
+            coordinates = [[float(longitudes[index]), float(latitudes[index])], [float(longitudes[index + 1]), float(latitudes[index + 1])]]
+            additional = sorted(extra_sides.get((route_name, index), set()))
+            topology = trace.get("edge_sources", {}).get(edge_key, "Automatisch ergänzt, ungeprüft") if inferred else "Bestand oder bestätigt"
+            properties = {"name": route_name, "mast_start": start, "mast_end": end,
+                          "extra_sides": ",".join(additional), "has_extra_systems": bool(additional),
+                          "topology": topology}
+            sides = ["A", "B", *additional]
+            for side_index, side in enumerate(sides):
+                key = (route_name, index, side)
+                system_name = "" if inferred else resolved.get(key, "")
+                candidates = model_lookup.get(_system_name_key(system_name), [])
+                line = _model_for_system(system_name, start, end, candidates) if system_name else None
+                model_name = line["name"] if line else ""
+                status = (
+                    "Verlauf ungeprüft; System offen" if inferred else
+                    "Mehrdeutige Systemlage" if key in ambiguous_keys else
+                    "Keine Systemlage zugeordnet" if not system_name else
+                    "Modellabschnitt nicht eindeutig" if line is None else
+                    "Automatisch zwischen Systempunkten, ungeprüft" if key not in matches else
+                    "Automatisch über Systempunkt, ungeprüft"
+                )
+                properties[f"system_{side}"] = system_name
+                properties[f"model_{side}"] = model_name
+                properties[f"status_{side}"] = status
+                properties[f"lth_tid_{side}"] = line.get("LTH_TID", "") if line else ""
+                systems.append({
+                    "type": "Feature", "geometry": {"type": "LineString", "coordinates": coordinates},
+                    "properties": {"name": route_name, "mast_start": start, "mast_end": end, "side": side,
+                                   "system": system_name, "model": model_name, "status": status,
+                                   "topology": properties["topology"],
+                                   "lth_tid": line.get("LTH_TID", "") if line else "",
+                                   "offset": (side_index - (len(sides) - 1) / 2) * 6},
+                })
+            routes.append({"type": "Feature", "geometry": {"type": "LineString", "coordinates": coordinates}, "properties": properties})
+    return {"type": "FeatureCollection", "features": routes}, {"type": "FeatureCollection", "features": systems}
 
 
 def _offset_polyline(
@@ -417,6 +743,110 @@ def _phase_plan_for_route(trace: dict, route_name: str, catalog: dict) -> dict |
     if len(matches) != 1:
         return None
     return matches[0]
+
+
+def _add_plan_route_edges(route_traces: dict, catalog: dict, max_segment_length: float = 1000.0) -> int:
+    added = 0
+    for route_name, trace in route_traces.items():
+        plan = _phase_plan_for_route(trace, route_name, catalog)
+        if plan is None:
+            continue
+        route_key = _normalized_plan_key(route_name)
+        route_edges = [edges for name, edges in plan.get("phase_edges_by_route", {}).items()
+                       if _normalized_plan_key(name) == route_key]
+        if len(route_edges) != 1:
+            continue
+        points = trace.get("mast_points", {})
+        if not points:
+            continue
+        point_names = list(points)
+        point_indices = {name: index for index, name in enumerate(point_names)}
+        east, north = _PROJECTED_TRANSFORMER.transform(
+            [points[name][1] for name in point_names], [points[name][0] for name in point_names]
+        )
+        positions = np.column_stack((east, north))
+        ambiguous = trace.get("ambiguous_mast_numbers", set())
+        existing = {
+            tuple(sorted((str(first).strip().casefold(), str(second).strip().casefold())))
+            for first, second in zip(trace.get("mast_numbers", []), trace.get("mast_numbers", [])[1:])
+            if first is not None and second is not None
+        }
+        for edge in route_edges[0]:
+            names = [str(value).strip().casefold() for value in edge.get("mast_numbers", [])]
+            if len(names) != 2 or names[0] == names[1] or not {"L1", "L2", "L3"}.issubset(edge.get("phases", [])):
+                continue
+            key = tuple(sorted(names))
+            if key in existing or any(name not in points or name in ambiguous for name in names):
+                continue
+            longitude = [points[name][1] for name in names]
+            latitude = [points[name][0] for name in names]
+            start = positions[point_indices[names[0]]]
+            end = positions[point_indices[names[1]]]
+            direction = end - start
+            length = float(np.linalg.norm(direction))
+            if length <= 0 or length > max_segment_length:
+                continue
+            fractions = (positions - start) @ direction / (length * length)
+            distances = np.linalg.norm(positions - (start + fractions[:, None] * direction), axis=1)
+            if np.any((fractions > 0.05) & (fractions < 0.95) & (distances < 30)):
+                continue
+            trace["lat"].extend(latitude + [None])
+            trace["lon"].extend(longitude + [None])
+            trace["mast_numbers"].extend(names + [None])
+            trace["segments"] += 1
+            trace.setdefault("inferred_edges", set()).add(key)
+            trace.setdefault("edge_sources", {})[key] = "LFPlan automatisch, ungeprüft"
+            existing.add(key)
+            added += 1
+    return added
+
+
+def _route_gap_candidates(route_traces: dict, max_distance: float = 1000.0, max_neighbors: int | None = None) -> pd.DataFrame:
+    rows = []
+    for route_name, trace in route_traces.items():
+        points = trace.get("mast_points", {})
+        ambiguous = trace.get("ambiguous_mast_numbers", set())
+        edges = {
+            tuple(sorted((str(first).strip().casefold(), str(second).strip().casefold())))
+            for first, second in zip(trace.get("mast_numbers", []), trace.get("mast_numbers", [])[1:])
+            if first is not None and second is not None
+        }
+        degree = {name: 0 for name in points}
+        for first, second in edges:
+            if first in degree:
+                degree[first] += 1
+            if second in degree:
+                degree[second] += 1
+        names = [name for name in points if degree[name] <= 1 and name not in ambiguous]
+        if len(names) < 2:
+            continue
+        east, north = _PROJECTED_TRANSFORMER.transform(
+            [points[name][1] for name in names], [points[name][0] for name in names]
+        )
+        positions = np.column_stack((east, north))
+        tree = cKDTree(positions)
+        seen = set()
+        for index, name in enumerate(names):
+            nearby = []
+            for neighbor in tree.query_ball_point(positions[index], max_distance):
+                if neighbor == index:
+                    continue
+                key = tuple(sorted((name, names[neighbor])))
+                if key in edges:
+                    continue
+                distance = float(np.linalg.norm(positions[index] - positions[neighbor]))
+                if distance > 0:
+                    nearby.append((distance, key))
+            candidates = sorted(nearby)
+            if max_neighbors is not None:
+                candidates = candidates[:max_neighbors]
+            for distance, key in candidates:
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append({"Trasse": route_name, "Mast_von": key[0], "Mast_bis": key[1],
+                             "Abstand_m": round(distance, 1), "Status": "Geografischer Kandidat; nicht bestätigt"})
+    return pd.DataFrame(rows, columns=["Trasse", "Mast_von", "Mast_bis", "Abstand_m", "Status"])
 
 
 def _phase_layouts_for_route(trace: dict, route_name: str, catalog: dict) -> dict:
@@ -830,7 +1260,7 @@ def _prepare_model_line_payload(
         profile_times = [value.strftime("%d.%m.%Y %H:%M") for value in profiles["Datum"]]
         for column in profiles.columns[1:]:
             series = pd.to_numeric(profiles[column].astype(str).str.replace(",", ".", regex=False), errors="coerce")
-            profile_values[str(column).strip()] = [None if pd.isna(value) else float(value) for value in series]
+            profile_values[str(column).strip()] = [None if pd.isna(value) or not np.isfinite(value) else float(value) for value in series]
 
     for line_name in connections["Leitung"].dropna().astype(str).str.strip():
         line_name = line_name.strip()
@@ -887,6 +1317,7 @@ def _prepare_model_line_payload(
             "name": line_name,
             "LTG": ltg,
             "LTH": lth,
+            "LTH_TID": "" if pd.isna(tid) else str(tid),
             "properties": properties,
             "profile": profile_name,
         })
@@ -897,6 +1328,127 @@ def _prepare_model_line_payload(
         "profiles": profile_values,
         "beseilungsLegend": beseilungs_legende,
     }
+
+
+def _write_lazy_profiles(output_path: Path, profiles: dict) -> dict:
+    if not profiles:
+        return {}
+    profile_dir = output_path.parent / (output_path.stem + "_Lastgaenge")
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    profile_files = {}
+    for name, values in profiles.items():
+        script = (
+            "window.__gpProfileData = window.__gpProfileData || {};\n"
+            f"window.__gpProfileData[{json.dumps(name, ensure_ascii=True)}] = "
+            f"{json.dumps(values, ensure_ascii=True, separators=(',', ':'), allow_nan=False)};\n"
+        )
+        filename = hashlib.sha256(script.encode("utf-8")).hexdigest() + ".js"
+        try:
+            with (profile_dir / filename).open("x", encoding="utf-8") as profile_file:
+                profile_file.write(script)
+        except FileExistsError:
+            pass
+        profile_files[name] = quote(profile_dir.name, safe="") + "/" + filename
+    return profile_files
+
+
+def _maplibre_geojson(points: pd.DataFrame, route_traces: dict, hover_text: list[str]) -> dict:
+    id_column = "Objekt-ID im Quellsystem (EAM)"
+    mast_features = []
+    for (_, point), details in zip(points.iterrows(), hover_text, strict=True):
+        identifier = point.get(id_column)
+        mast_features.append({
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [float(point["_longitude"]), float(point["_latitude"])],
+            },
+            "properties": {
+                "id": "" if pd.isna(identifier) else str(identifier),
+                "details": details,
+            },
+        })
+
+    route_features = []
+    for name, trace in route_traces.items():
+        paths = []
+        current_path = []
+        for latitude, longitude in zip(trace["lat"], trace["lon"], strict=True):
+            if latitude is None or longitude is None:
+                if len(current_path) >= 2:
+                    paths.append(current_path)
+                current_path = []
+            else:
+                current_path.append([float(longitude), float(latitude)])
+        if len(current_path) >= 2:
+            paths.append(current_path)
+        if paths:
+            route_features.append({
+                "type": "Feature",
+                "geometry": {"type": "MultiLineString", "coordinates": paths},
+                "properties": {"name": str(name), "stammleitung": str(trace.get("stammleitung", ""))},
+            })
+
+    return {
+        "masts": {"type": "FeatureCollection", "features": mast_features},
+        "routes": {"type": "FeatureCollection", "features": route_features},
+    }
+
+
+def _maplibre_trace_feature(trace, properties: dict) -> dict | None:
+    paths = []
+    path = []
+    for latitude, longitude in zip(trace.lat, trace.lon, strict=True):
+        if latitude is None or longitude is None:
+            if len(path) >= 2:
+                paths.append(path)
+            path = []
+        else:
+            path.append([float(longitude), float(latitude)])
+    if len(path) >= 2:
+        paths.append(path)
+    if not paths:
+        return None
+    return {
+        "type": "Feature",
+        "geometry": {"type": "MultiLineString", "coordinates": paths},
+        "properties": properties,
+    }
+
+
+def _write_maplibre_preview(output_path: Path, data: dict, center: list[float], zoom: float) -> None:
+    assets = Path(__file__).parent / "assets"
+    asset_dir = output_path.parent / (output_path.stem + "_assets")
+    asset_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("maplibre-gl-5.6.1.js", "maplibre-gl-5.6.1.css", "maplibre-gl-5.6.1-LICENSE.txt", "mitnetz-maplibre.js", "mitnetz-maplibre-features.js", "mitnetz-maplibre.css"):
+        shutil.copyfile(assets / name, asset_dir / name)
+    asset_url = quote(asset_dir.name, safe="")
+    payload = json.dumps({"data": data, "center": center, "zoom": zoom}, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
+    html = f'''<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MitNetz | Netzkarte</title>
+<link rel="stylesheet" href="{asset_url}/maplibre-gl-5.6.1.css">
+<link rel="stylesheet" href="{asset_url}/mitnetz-maplibre.css"></head>
+<body><main id="map" aria-label="MitNetz Karte"></main>
+<aside class="controls"><h1>MitNetz <span>Netzkarte</span></h1>
+<label for="basemap">Hintergrundkarte</label><select id="basemap"><option value="geobasis">Geobasis</option><option value="imagery">Luftbild</option><option value="none">Keine</option></select>
+<p id="basemap-status" role="status"></p><button id="basemap-retry" type="button" hidden>Erneut laden</button>
+<label class="check"><input type="checkbox" id="show-masts" checked> Masten</label>
+<label for="mast-damage">Masten einfärben nach</label><select id="mast-damage"><option value="">Keine Mastzustandsfarbe</option><option value="Zustand_Fundament">Fundament</option><option value="Zustand_Konstruktion_unten">Konstruktion unten</option><option value="Zustand_Isolation">Isolation</option><option value="Zustand_Konstruktion_oben">Konstruktion oben</option></select>
+<div id="damage-legend" class="legend" hidden></div>
+<label class="check"><input type="checkbox" id="show-routes" checked> Trassen</label>
+<p id="system-status">Systemzuordnung automatisch, ungeprüft. A/B-Seitenlage schematisch.</p>
+<label for="route">Trasse</label><select id="route"><option value="">Alle Trassen</option></select>
+<label for="line-color">Leitung einfärben nach</label><select id="line-color"><option value="route">Nach Trasse</option><option value="phases">Phasen (LFP)</option><option value="auslastung">Auslastung / Zeit</option><option value="beseilung">Beseilung</option><option value="Ice">Ice</option><option value="R1">R1</option><option value="X1">X1</option><option value="R0">R0</option><option value="X0">X0</option><option value="Izul_Last">Izul Last</option><option value="Izul_Wind">Izul Wind</option><option value="Auslastung Mittel 2025">Auslastung Mittel 2025</option><option value="Relative Auslastung Mittel">Relative Auslastung Mittel</option><option value="Trassierung">Trassierung [°C]</option><option value="CB">CB</option><option value="CE">CE</option></select>
+<div id="phase-controls" hidden><label class="check"><input type="checkbox" id="show-L1" checked> L1</label><label class="check"><input type="checkbox" id="show-L2" checked> L2</label><label class="check"><input type="checkbox" id="show-L3" checked> L3</label><label class="check"><input type="checkbox" id="show-links" checked> Steilverbindungen (LFP-Kandidaten)</label><p id="phase-status" role="status"></p></div>
+<div id="line-legend" class="legend" hidden></div><div id="time-controls" hidden><div class="time-row"><button id="play" type="button" title="Wiedergabe starten" aria-label="Wiedergabe starten">▶</button><input id="time" type="range" min="0" max="0" value="0"></div><div id="time-label"></div></div>
+<label class="check"><input type="checkbox" id="show-380"> 380-kV-Netz (OSM)</label><p id="status-380" role="status"></p>
+<p id="status" role="status"></p></aside>
+<script id="map-data" type="application/json">{payload}</script>
+<script src="{asset_url}/maplibre-gl-5.6.1.js"></script>
+<script src="{asset_url}/mitnetz-maplibre-features.js"></script>
+<script src="{asset_url}/mitnetz-maplibre.js"></script></body></html>'''
+    output_path.write_text(html, encoding="utf-8")
 
 
 def create_mast_map(
@@ -912,6 +1464,7 @@ def create_mast_map(
     model_knots: pd.DataFrame | None = None,
     model_load_profiles: pd.DataFrame | None = None,
     pronet_lines: pd.DataFrame | None = None,
+    maplibre_only: bool = False,
 ) -> dict:
     points, skipped = prepare_mast_points(masts)
     if points.empty:
@@ -1000,9 +1553,25 @@ def create_mast_map(
     if topology_path.is_file():
         topology = json.loads(topology_path.read_text(encoding="utf-8"))
         _add_confirmed_route_edges(route_traces, points, maintenance, topology.get("edges", []))
+        _add_source_mast_edges(route_traces, points, maintenance, topology.get("source_mast_edges", []))
     geographic_route_traces = route_traces
     phase_catalog_path = phase_catalog_path or Path(__file__).parent / "output" / "LFPlan_Katalog.json"
     phase_catalog = _load_phase_catalog(phase_catalog_path)
+    maintenance_columns = ["Stammleitung", "Trasse", "Mastnummer", "Bauleitnummer (**)"]
+    maintenance_records = (maintenance.reindex(columns=maintenance_columns).fillna("").astype(str).to_dict(orient="records")
+                           if maintenance is not None else [])
+    maintenance_routes = {(record["Stammleitung"].strip(), record["Trasse"].strip()) for record in maintenance_records}
+    conductor_catalog = {"plans": [dict(plan) for plan in phase_catalog.get("plans", [])
+                                   if any((route.get("stammleitung", ""), route.get("trasse", "")) in maintenance_routes
+                                          for route in plan.get("routes", []))]}
+    conductor_errors = _read_missing_conductor_texts(conductor_catalog, Path(__file__).parent / "output" / "LFPlan_DXF")
+    for error in conductor_errors:
+        warnings.warn(f"Beseilung aus LFPlan nicht gelesen: {error}", stacklevel=2)
+    conductor_rows = _conductor_review_rows(conductor_catalog, maintenance_records)
+    _add_plan_route_edges(geographic_route_traces, phase_catalog)
+    plan_conductor_conflicts = {}
+    plan_conductor_edges = _plan_conductor_edges(geographic_route_traces, conductor_rows, plan_conductor_conflicts)
+    gap_report = _route_gap_candidates(geographic_route_traces)
     phase_route_traces = {}
     phase_edges_by_route = {}
     for route_name, trace_data in geographic_route_traces.items():
@@ -1017,7 +1586,8 @@ def create_mast_map(
             phase_edges_by_route[route_name] = phase_edges
     display_route_traces = geographic_route_traces
     line_count = sum(trace["segments"] for trace in display_route_traces.values())
-    system_matches = _match_systems_to_segments(display_route_traces, systems)
+    ambiguous_systems = set()
+    system_matches = _match_systems_to_segments(display_route_traces, systems, ambiguous_keys=ambiguous_systems)
     model_payload = _prepare_model_line_payload(model_connections, model_load_profiles, pronet_lines)
 
     def _model_name_key(value: object) -> str:
@@ -1209,7 +1779,6 @@ def create_mast_map(
         trace_data = display_route_traces[route_name]
         latitudes = trace_data.get("lat", [])
         longitudes = trace_data.get("lon", [])
-        mast_numbers = trace_data.get("mast_numbers", [])
         segment_groups = []
 
         group = None
@@ -1316,36 +1885,18 @@ def create_mast_map(
                 visible=False,
                 showlegend=False,
             ))
-    lat380, lon380 = [], []
-    substation_coords_380 = {
-        "Prl": (51.4884, 13.7765),
-        "Grs": (51.6067, 14.0243),
-        "JeN": (51.8389, 14.4522),
-        "Rag": (51.8746, 13.9040),
-        "Adb": (51.5200, 13.8000),
-        "Bär": (51.3960, 14.5745),
-        "Eh":  (51.4595, 13.5412),
-        "Thy": (51.1000, 12.5000),
-        "Str": (51.3000, 13.2300),
-    }
-    if lines380 is not None and not lines380.empty:
-        try:
-            for _, row in lines380.iterrows():
-                start = str(row.get("Start", "")).strip()
-                ziel = str(row.get("Ziel", "")).strip()
-                if start in substation_coords_380 and ziel in substation_coords_380:
-                    s_lat, s_lon = substation_coords_380[start]
-                    e_lat, e_lon = substation_coords_380[ziel]
-                    lat380.extend([s_lat, e_lat, None])
-                    lon380.extend([s_lon, e_lon, None])
-        except Exception:
-            pass
-
     open380_trace_indices = [len(figure.data)]
     figure.add_trace(go.Scattermap(
-        lat=lat380, lon=lon380, mode="lines",
+        lat=[], lon=[], mode="lines",
         line={"width": 2.4, "color": "#6F42C1"},
-        hoverinfo="skip", name="380-kV-Netz (Lokal)",
+        hoverinfo="skip", name="380-kV-Leitungen (OSM)",
+        visible=False, showlegend=False,
+    ))
+    open380_trace_indices.append(len(figure.data))
+    figure.add_trace(go.Scattermap(
+        lat=[], lon=[], mode="markers", text=[],
+        marker={"size": 7, "color": "#6F42C1", "opacity": 1},
+        hovertemplate="%{text}<extra></extra>", name="380-kV-Umspannwerke (OSM)",
         visible=False, showlegend=False,
     ))
 
@@ -1390,6 +1941,33 @@ def create_mast_map(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    conductor_report_path = output_path.with_name(output_path.stem + "_LFPlan_Beseilung.csv")
+    conductor_methods = {"kandidat_ungeprueft": "Mastgrenzen und BL", "kandidat_ohne_BL_ungeprueft": "Mastgrenzen ohne Plan-BL",
+                         "kandidat_plan_mastbereich_ungeprueft": "Plan-Mastbereich; Grenzmasten fehlen"}
+    conductor_report_rows = [
+        {"Trasse": route, "Mast_von": first, "Mast_bis": second, "Leiterseil": items[0]["value"],
+         "LFPlan": "; ".join(sorted({item["source"] for item in items if item["source"]})),
+         "BL": ", ".join(sorted({item["bl"] for item in items if item["bl"]})),
+         "Zuordnung": "; ".join(sorted({conductor_methods.get(item["status"], item["status"]) for item in items})),
+         "Status": "Automatisch aus LFPlan; Systemseite offen; ungeprüft"}
+        for (route, first, second), items in plan_conductor_edges.items()
+    ]
+    conductor_report_rows.extend(
+        {"Trasse": route, "Mast_von": first, "Mast_bis": second,
+         "Leiterseil": " | ".join(sorted({item["value"] for item in items})),
+         "LFPlan": "; ".join(sorted({item["source"] for item in items if item["source"]})),
+         "BL": ", ".join(sorted({item["bl"] for item in items if item["bl"]})),
+         "Zuordnung": "; ".join(sorted({conductor_methods.get(item["status"], item["status"]) for item in items})),
+         "Status": "Widersprüchliche LFPlan-Beseilung; keine Zuordnung"}
+        for (route, first, second), items in plan_conductor_conflicts.items()
+    )
+    conductor_report = pd.DataFrame(conductor_report_rows, columns=["Trasse", "Mast_von", "Mast_bis", "Leiterseil", "LFPlan", "BL", "Zuordnung", "Status"])
+    conductor_report.to_csv(conductor_report_path, sep=";", index=False, encoding="utf-8-sig")
+    gap_report_path = output_path.with_name(output_path.stem + "_Verlauf_Pruefung.csv")
+    gap_report.to_csv(gap_report_path, sep=";", index=False, encoding="utf-8-sig")
+    preview_path = output_path.with_name(output_path.stem + "_MapLibre.html")
+    preview_link = ""
+    model_payload["profileFiles"] = _write_lazy_profiles(output_path, model_payload.pop("profiles"))
     mast_trace_index = len(figure.data) - 1
 
     mast_damage_arrays = {}
@@ -1405,6 +1983,95 @@ def create_mast_map(
             maintenance_row = maintenance_by_id.get(mast_id, {})
             value = maintenance_row.get(column) if maintenance_row else None
             mast_damage_arrays[column].append("" if value is None or pd.isna(value) else str(value).strip())
+    try:
+        map_data = _maplibre_geojson(points, geographic_route_traces, hover_text)
+        map_data["routes"], map_data["systems"] = _maplibre_system_layers(
+            geographic_route_traces, system_matches, ambiguous_systems, model_payload["lines"]
+        )
+        conductor_types = sorted({items[0]["value"] for items in plan_conductor_edges.values()}, key=str.casefold)
+        conductor_colors = {}
+        if conductor_types:
+            from matplotlib import pyplot as plt
+            from matplotlib.colors import to_hex
+            cmap = plt.get_cmap("turbo", len(conductor_types))
+            existing_colors = {item["name"].casefold(): item["farbe"] for item in model_payload.get("beseilungsLegend", [])}
+            conductor_colors = {value: existing_colors.get(value.casefold(), to_hex(cmap(index)))
+                                for index, value in enumerate(conductor_types)}
+        for feature in map_data["routes"]["features"]:
+            properties = feature["properties"]
+            edge_key = (properties["name"], *sorted((properties["mast_start"].strip().casefold(), properties["mast_end"].strip().casefold())))
+            evidence = plan_conductor_edges.get(edge_key, [])
+            if evidence:
+                properties["plan_conductor"] = evidence[0]["value"]
+                properties["plan_color"] = conductor_colors[evidence[0]["value"]]
+                properties["plan_sources"] = "; ".join(sorted({item["source"] for item in evidence if item["source"]}))
+                properties["plan_bls"] = ", ".join(sorted({item["bl"] for item in evidence if item["bl"]}))
+                properties["plan_status"] = ", ".join(sorted({item["status"] for item in evidence}))
+        map_data["plan_conductors"] = [{"name": value, "color": conductor_colors[value]} for value in conductor_types]
+        map_data["consensus"] = _system_consensus(map_data["systems"]["features"], model_payload["lines"])
+        for feature in map_data["systems"]["features"]:
+            properties = feature["properties"]
+            common = map_data["consensus"].get(properties["system"], {}).get("properties", {}) if not properties["model"] else {}
+            properties["gemeinsame_werte"] = ", ".join(sorted(common))
+        system_report_path = output_path.with_name(output_path.stem + "_Systemzuordnung.csv")
+        system_report = pd.DataFrame([feature["properties"] for feature in map_data["systems"]["features"]],
+                                     columns=["name", "mast_start", "mast_end", "side", "system", "model", "lth_tid", "status", "topology", "gemeinsame_werte"])
+        system_report.rename(columns={"name": "Trasse", "mast_start": "Mast_von", "mast_end": "Mast_bis",
+                                      "side": "Systemlage", "system": "Systemname", "model": "Modellleitung",
+                                      "lth_tid": "LTH_TID", "status": "Status", "topology": "Verlauf_Herkunft", "gemeinsame_werte": "Einheitliche_Kennwerte"}).to_csv(
+                                          system_report_path, sep=";", index=False, encoding="utf-8-sig")
+        map_data["phases"] = {"type": "FeatureCollection", "features": [
+            feature
+            for item in system_trace_indices
+            if (feature := _maplibre_trace_feature(figure.data[item["index"]], {
+                "route": item["route"], "side": item["side"], "phase": item["phase"],
+            })) is not None
+        ]}
+        map_data["phaseLinks"] = {"type": "FeatureCollection", "features": [
+            {
+                "type": "Feature", "geometry": {"type": "Point", "coordinates": [float(lon), float(lat)]},
+                "properties": {"route": item["route"], "details": text},
+            }
+            for item in vertical_link_trace_indices
+            for lat, lon, text in zip(
+                figure.data[item["index"]].lat,
+                figure.data[item["index"]].lon,
+                figure.data[item["index"]].hovertext,
+                strict=True,
+            )
+        ]}
+        for index, feature in enumerate(map_data["masts"]["features"]):
+            feature["properties"]["number"] = mast_numbers[index]
+            for column, values in mast_damage_arrays.items():
+                feature["properties"][column] = values[index].strip().lower().replace(" ", "")
+        map_data["model"] = model_payload
+        _write_maplibre_preview(preview_path, map_data, [center_lon, center_lat], zoom)
+        preview_link = f'<div class="control-group"><a href="{escape(quote(preview_path.name), quote=True)}" target="_blank" rel="noopener" style="color:#a6e2d1">MapLibre-Vorschau öffnen</a></div>'
+    except (OSError, ValueError) as error:
+        warnings.warn(f"MapLibre-Vorschau konnte nicht erzeugt werden: {error}", stacklevel=2)
+        preview_path = None
+    if maplibre_only:
+        if preview_path is None:
+            raise RuntimeError("Die MapLibre-Karte konnte nicht erzeugt werden.")
+        report_path = output_path.with_name(output_path.stem + "_LFPlan_Zuordnung.csv")
+        assignment_report.to_csv(report_path, sep=";", index=False, encoding="utf-8-sig")
+        if open_browser:
+            webbrowser.open(preview_path.resolve().as_uri())
+        return {
+            "displayed": len(points),
+            "skipped_without_coordinates": skipped,
+            "line_segments": line_count,
+            "system_segments": len(system_matches),
+            "output_path": preview_path,
+            "preview_path": preview_path,
+            "phase_assignment_report": report_path,
+            "system_assignment_report": system_report_path,
+            "conductor_assignment_report": conductor_report_path,
+            "route_gap_report": gap_report_path,
+            "phase_assignment_counts": assignment_counts,
+            "mapped_route_traces": sum(1 for value in route_segment_model_map.values() if value),
+            "unmapped_route_traces": sum(1 for value in route_segment_model_map.values() if not value),
+        }
     label_script = f"""
     const graph = document.getElementById('{{plot_id}}');
     const mastNumbers = {json.dumps(mast_numbers, ensure_ascii=True)};
@@ -1418,12 +2085,18 @@ def create_mast_map(
     const open380TraceIndices = {json.dumps(open380_trace_indices)};
     const routeStylePalette = {json.dumps(route_palette, ensure_ascii=True)};
     const basemapLayer = {json.dumps(basemap_layer, ensure_ascii=True)};
+    const imageryLayer = {{
+        below: 'traces', sourcetype: 'raster',
+        sourceattribution: 'Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+        source: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}']
+    }};
     const modelLinePayload = {json.dumps(model_payload, ensure_ascii=True)};
     const routeModelMap = {json.dumps(route_model_map, ensure_ascii=True)};
 
     const panelStyle = document.createElement('style');
     panelStyle.textContent = `
       #mitnetz-controls {{ position:absolute; z-index:20; top:64px; right:18px; width:248px;
+                max-height:calc(100vh - 84px); overflow-y:auto; box-sizing:border-box;
         background:rgba(16,20,25,.96); color:#edf4f2; border:1px solid #2d3a40;
         border-radius:6px; box-shadow:0 10px 28px rgba(0,0,0,.24); font-family:'Segoe UI',sans-serif;
         padding:14px 14px 12px; }}
@@ -1436,7 +2109,8 @@ def create_mast_map(
         border:1px solid #3b494f; border-radius:4px; padding:0 8px; outline:none; margin-top:4px; }}
       #model-load-hover {{ position:absolute; z-index:30; display:none; width:280px; height:170px;
         background:rgba(16,20,25,.98); color:#edf4f2; border:1px solid #3b494f; border-radius:6px;
-        box-shadow:0 10px 28px rgba(0,0,0,.32); padding:10px; pointer-events:none; }}
+                box-shadow:0 10px 28px rgba(0,0,0,.32); padding:10px; box-sizing:border-box; }}
+            #model-load-close {{ float:right; color:#edf4f2; background:transparent; border:0; cursor:pointer; font-size:18px; }}
       #model-load-hover svg {{ width:260px; height:120px; display:block; }}
       #mitnetz-controls .control-group {{ border-top:1px solid #303a40; margin-top:11px; padding-top:9px; }}
             #basemap-status {{ font-size:11px; line-height:1.4; color:#bfcac7; }}
@@ -1449,24 +2123,15 @@ def create_mast_map(
     panel.id = 'mitnetz-controls';
     panel.innerHTML = `
       <h3>Ebenen</h3>
-      <div class="control-row"><input id="show-masts" type="checkbox" checked><label for="show-masts">Masten</label></div>
-      <div class="control-row"><input id="show-110" type="checkbox" checked><label for="show-110">110-kV-Trassen</label></div>
-    <div class="control-row"><input id="show-basemap" type="checkbox" checked><label for="show-basemap">Hintergrundkarte</label></div>
-    <div class="control-row"><input id="show-l1" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L1']}"></span><label for="show-l1">Phasen L1 (LFP)</label></div>
-    <div class="control-row"><input id="show-l2" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L2']}"></span><label for="show-l2">Phasen L2 (LFP)</label></div>
-    <div class="control-row"><input id="show-l3" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L3']}"></span><label for="show-l3">Phasen L3 (LFP)</label></div>
-    <div id="phase-status" role="status" style="font-size:11px;color:#bfcac7"></div>
-    <div class="control-row"><input id="show-phase-links" type="checkbox" checked><label for="show-phase-links">Steilverbindungen (LFP-Kandidaten)</label></div>
-      <div class="control-row"><input id="show-380" type="checkbox"><label for="show-380">380-kV-Netz (Lokal)</label></div>
-    <div id="status-380" role="status" style="font-size:11px;color:#bfcac7"></div>
-    <div style="font-size:10px;color:#bfcac7">380 kV: © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener" style="color:#bfcac7">OpenStreetMap-Mitwirkende</a></div>
-      <div class="control-group">
-        <label for="route-select">Trasse auswählen</label>
-        <select id="route-select"><option value="">Alle Trassen</option></select>
-        <div id="line-legend" style="margin-top:10px;display:none">
-          <div id="line-legend-title" style="font-size:11px;color:#bfcac7;margin-bottom:5px"></div>
-          <div id="line-legend-items"></div>
+                {preview_link}
+        <div class="control-group">
+    <label for="basemap-select">Hintergrundkarte</label>
+    <select id="basemap-select"><option value="geobasis">Geobasis</option><option value="imagery">Luftbild / Orthofoto</option><option value="none">Keine</option></select>
+        <div id="basemap-status" role="status"></div>
+        <button id="basemap-retry" type="button" hidden>Erneut laden</button>
         </div>
+        <div class="control-group">
+                <div class="control-row"><input id="show-masts" type="checkbox" checked><label for="show-masts">Masten</label></div>
         <label for="mast-damage-select" style="display:block;margin-top:10px">Masten einfärben nach</label>
         <select id="mast-damage-select">
           <option value="">Keine Mastzustandsfarbe</option>
@@ -1481,9 +2146,15 @@ def create_mast_map(
                     <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#ff8c00"></span>Sk.2</div>
                     <div style="display:flex;align-items:center;gap:7px;margin:3px 0"><span style="width:22px;height:4px;background:#d7191c"></span>Sk.3</div>
         </div>
+        </div>
+        <div class="control-group">
+                <div class="control-row"><input id="show-110" type="checkbox" checked><label for="show-110">Trasse</label></div>
+                <label for="route-select">Trasse auswählen</label>
+                <select id="route-select"><option value="">Alle Trassen</option></select>
         <label for="line-color-select" style="display:block;margin-top:10px">Leitung einfärben nach</label>
         <select id="line-color-select">
           <option value="route">Nach Trasse</option>
+                    <option value="phases">Phasen (LFP)</option>
           <option value="auslastung">Auslastung / Zeit</option>
           <option value="beseilung">Beseilung</option>
           <option value="Ice">Ice</option>
@@ -1499,33 +2170,75 @@ def create_mast_map(
           <option value="CB">CB</option>
           <option value="CE">CE</option>
         </select>
-        <div style="display:flex;align-items:center;gap:7px;margin-top:8px">
+                <div id="phase-controls" style="display:none">
+                    <div class="control-row"><input id="show-l1" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L1']}"></span><label for="show-l1">Phasen L1 (LFP)</label></div>
+                    <div class="control-row"><input id="show-l2" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L2']}"></span><label for="show-l2">Phasen L2 (LFP)</label></div>
+                    <div class="control-row"><input id="show-l3" type="checkbox" checked><span class="phase-swatch" style="background:{_PHASE_COLORS['L3']}"></span><label for="show-l3">Phasen L3 (LFP)</label></div>
+                    <div id="phase-status" role="status" style="font-size:11px;color:#bfcac7"></div>
+                    <div class="control-row"><input id="show-phase-links" type="checkbox" checked><label for="show-phase-links">Steilverbindungen (LFP-Kandidaten)</label></div>
+                </div>
+                <div id="line-legend" style="margin-top:10px;display:none">
+                    <div id="line-legend-title" style="font-size:11px;color:#bfcac7;margin-bottom:5px"></div>
+                    <div id="line-legend-items"></div>
+                </div>
+                <div id="model-time-controls" style="display:none">
+                <div style="display:flex;align-items:center;gap:7px;margin-top:8px">
           <button id="model-play" type="button" style="width:34px;height:30px">▶</button>
           <input id="model-time" type="range" min="0" max="0" value="0" style="flex:1">
         </div>
         <div id="model-time-label" style="font-size:11px;color:#bfcac7;margin-top:5px"></div>
-            </div>
-            <div class="control-group">
-                <div id="basemap-status" role="status">Hintergrundkarte wird geprüft …</div>
-                <button id="basemap-retry" type="button" hidden>Erneut laden</button>
+        </div>
+        <div class="control-row"><input id="show-380" type="checkbox"><label for="show-380">380-kV-Netz (OSM)</label></div>
+        <div id="status-380" role="status" style="font-size:11px;color:#bfcac7"></div>
+        <div style="font-size:10px;color:#bfcac7">380 kV: © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener" style="color:#bfcac7">OpenStreetMap-Mitwirkende</a></div>
       </div>`;
     graph.parentElement.appendChild(panel);
 
     const loadHover = document.createElement('div');
     loadHover.id = 'model-load-hover';
     document.body.appendChild(loadHover);
+    const profileCache = new Map();
+    const profileRequests = new Map();
+    let profileSelection = 0;
+    function loadProfile(name) {{
+        if (profileCache.has(name)) return Promise.resolve(profileCache.get(name));
+        if (profileRequests.has(name)) return profileRequests.get(name);
+        const path = modelLinePayload.profileFiles?.[name];
+        if (!path) return Promise.reject(new Error('Kein Lastgang vorhanden'));
+        const request = new Promise((resolve, reject) => {{
+            const script = document.createElement('script');
+            script.src = path;
+            script.onload = () => {{
+                const values = window.__gpProfileData?.[name];
+                script.remove();
+                if (!Array.isArray(values)) {{ reject(new Error('Lastgang ungültig')); return; }}
+                profileCache.set(name, values);
+                delete window.__gpProfileData[name];
+                resolve(values);
+            }};
+            script.onerror = () => {{ script.remove(); reject(new Error('Lastgangdatei nicht erreichbar')); }};
+            document.head.appendChild(script);
+        }});
+        profileRequests.set(name, request);
+        request.finally(() => profileRequests.delete(name)).catch(() => {{}});
+        return request;
+    }}
         const basemapStatus = panel.querySelector('#basemap-status');
         const basemapRetry = panel.querySelector('#basemap-retry');
         function checkBasemap() {{
             basemapStatus.textContent = 'Hintergrundkarte wird geprüft …';
             basemapRetry.hidden = true;
             const image = new Image();
-            image.onload = () => {{ basemapStatus.textContent = 'Hintergrundkarte: basemap.de'; }};
+            const selection = panel.querySelector('#basemap-select').value;
+            if (selection === 'none') {{ basemapStatus.textContent = ''; return; }}
+            image.onload = () => {{ basemapStatus.textContent = selection === 'imagery' ? 'Hintergrundkarte: Esri World Imagery' : 'Hintergrundkarte: basemap.de'; }};
             image.onerror = () => {{
                 basemapStatus.textContent = 'Hintergrundkarte nicht erreichbar. Internet- oder Proxyverbindung prüfen.';
                 basemapRetry.hidden = false;
             }};
-            image.src = 'https://sgx.geodatenzentrum.de/wms_basemapde?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=de_basemapde_web_raster_farbe&STYLES=default&CRS=EPSG:3857&BBOX=1252344,6574807,1408887,6731350&WIDTH=256&HEIGHT=256&FORMAT=image/png';
+            image.src = selection === 'imagery'
+                ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/7/42/68'
+                : 'https://sgx.geodatenzentrum.de/wms_basemapde?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=de_basemapde_web_raster_farbe&STYLES=default&CRS=EPSG:3857&BBOX=1252344,6574807,1408887,6731350&WIDTH=256&HEIGHT=256&FORMAT=image/png';
         }}
         basemapRetry.addEventListener('click', () => location.reload());
         checkBasemap();
@@ -1553,16 +2266,19 @@ def create_mast_map(
     let request380 = null;
     let cached380 = null;
 
-    panel.querySelector('#show-basemap').addEventListener('change', event => {{
-        Plotly.relayout(graph, {{'map.layers': event.target.checked ? [basemapLayer] : []}});
+    panel.querySelector('#basemap-select').addEventListener('change', event => {{
+        const layer = event.target.value === 'geobasis' ? basemapLayer : event.target.value === 'imagery' ? imageryLayer : null;
+        Plotly.relayout(graph, {{'map.layers': layer ? [layer] : []}});
+        checkBasemap();
     }});
 
     function applyRouteSelection() {{
       const selected = routeSelect.value;
       const zoom = Number(graph._fullLayout?.map?.zoom ?? 0);
+            const phaseMode = panel.querySelector('#line-color-select').value === 'phases';
       const visibility = routeIndices.map(index => {{
         const routeName = Object.keys(routeTraceIndices).find(name => routeTraceIndices[name].includes(index));
-        return show110 && zoom < 13 && (!selected || selected === routeName);
+                return show110 && (!phaseMode || zoom < 13) && (!selected || selected === routeName);
       }});
       if (routeIndices.length) Plotly.restyle(graph, {{visible: visibility}}, routeIndices);
       if (selected) fitSelectedRoute(selected);
@@ -1590,7 +2306,9 @@ def create_mast_map(
     }}
 
     panel.querySelector('#show-110').addEventListener('change', event => {{
-      show110 = event.target.checked; applyRouteSelection();
+            show110 = event.target.checked;
+            applyModelLineStyling(Number(modelTime.value));
+            applyRouteSelection();
     }});
     routeSelect.addEventListener('change', applyRouteSelection);
         panel.querySelector('#show-l1').addEventListener('change', event => {{
@@ -1613,11 +2331,14 @@ def create_mast_map(
         function updateSystems() {{
             const zoom = Number(graph._fullLayout?.map?.zoom ?? 0);
             const selected = routeSelect.value;
+            const phaseMode = panel.querySelector('#line-color-select').value === 'phases';
+            panel.querySelector('#phase-controls').style.display = show110 && phaseMode ? 'block' : 'none';
             const modelMatchesRoute = () => true;
-            const routeVisibility = Object.keys(routeTraceIndices).map(routeName =>
-                show110 && zoom < 13
-                && (!selected || selected === routeName)
-                && modelMatchesRoute(routeName));
+            const routeVisibility = routeIndices.map(index => {{
+                const routeName = Object.keys(routeTraceIndices).find(name => routeTraceIndices[name].includes(index));
+                return show110 && (!phaseMode || zoom < 13)
+                    && (!selected || selected === routeName);
+            }});
             if (routeIndices.length) Plotly.restyle(graph, {{visible: routeVisibility}}, routeIndices);
             const available = systemTraces.some(trace =>
                 (!selected || selected === trace.route) && modelMatchesRoute(trace.route));
@@ -1627,7 +2348,7 @@ def create_mast_map(
             const indices = [], visibility = [];
             systemTraces.forEach(trace => {{
                 const phaseActive = (trace.phase === 'L1' && showL1) || (trace.phase === 'L2' && showL2) || (trace.phase === 'L3' && showL3);
-                const visible = show110 && phaseActive && zoom >= 13
+                const visible = show110 && phaseMode && phaseActive && zoom >= 13
                     && (!selected || selected === trace.route)
                     && modelMatchesRoute(trace.route);
                 indices.push(trace.index);
@@ -1638,7 +2359,7 @@ def create_mast_map(
             }}
             const verticalLinkIndices = verticalLinkTraces.map(trace => trace.index);
             const verticalLinkVisibility = verticalLinkTraces.map(trace =>
-                show110 && showPhaseLinks && zoom >= 13
+                show110 && phaseMode && showPhaseLinks && zoom >= 13
                 && (!selected || selected === trace.route)
                 && modelMatchesRoute(trace.route));
             if (verticalLinkIndices.length) {{
@@ -1763,18 +2484,19 @@ def create_mast_map(
 
     function applyModelLineStyling(timeIndex) {{
       const property = panel.querySelector('#line-color-select').value;
+            panel.querySelector('#model-time-controls').style.display = show110 && property === 'auslastung' ? 'block' : 'none';
       const colors = routeIndices.map(index => {{
         const modelName = routeSegmentModelMap[index] || '';
         const line = modelLinePayload.lines.find(item => item.name === modelName);
-        if (!line) return property === 'route' ? routeStylePalette[routeIndices.indexOf(index) % routeStylePalette.length] : '#808890';
-        if (property === 'route') return '#202428';
+        if (property === 'route' || property === 'phases') return '#202428';
+        if (!line) return '#808890';
         if (property === 'beseilung') {{
           if (!line.properties?.beseilung) return '#8a949e';
           return line.properties.beseilung_farbe || '#8a949e';
         }}
         if (property === 'auslastung') {{
           if (!line.profile) return '#808080';
-          const current = modelLinePayload.profiles[line.profile]?.[timeIndex];
+          const current = profileCache.get(line.profile)?.[timeIndex];
           const izul = line.properties?.Izul_Last;
           if (current === null || current === undefined || !izul) return '#808080';
           const amps = Math.abs(Number(current)) * 1e6 / (Math.sqrt(3) * 110000);
@@ -1790,7 +2512,8 @@ def create_mast_map(
       const legend = panel.querySelector('#line-legend');
       const title = panel.querySelector('#line-legend-title');
       const items = panel.querySelector('#line-legend-items');
-      legend.style.display = 'block';
+    legend.style.display = show110 && property !== 'route' && property !== 'phases' ? 'block' : 'none';
+    if (legend.style.display === 'none') return;
       const propertyNames = {{
         'auslastung': 'Auslastung / Zeit', 'beseilung': 'Beseilung / Tragfähigkeit',
         'Ice': 'Ice', 'R1': 'R1', 'X1': 'X1', 'R0': 'R0', 'X0': 'X0',
@@ -1853,6 +2576,20 @@ def create_mast_map(
     panel.querySelector('#line-color-select').addEventListener('change', () => {{
       applyModelLineStyling(Number(modelTime.value));
       applyRouteSelection();
+            if (panel.querySelector('#line-color-select').value === 'auslastung') {{
+                const names = new Set(routeIndices.map(index => {{
+                    const name = routeSegmentModelMap[index];
+                    return modelLinePayload.lines.find(line => line.name === name)?.profile;
+                }}).filter(Boolean));
+                modelTimeLabel.textContent = 'Lastgänge werden geladen …';
+                Promise.allSettled(Array.from(names, loadProfile)).then(results => {{
+                    if (panel.querySelector('#line-color-select').value !== 'auslastung') return;
+                    applyModelLineStyling(Number(modelTime.value));
+                    modelTimeLabel.textContent = results.some(result => result.status === 'rejected')
+                        ? 'Einige Lastgänge konnten nicht geladen werden.'
+                        : modelLinePayload.times[Number(modelTime.value)] || '';
+                }});
+            }}
     }});
 
     modelTime.addEventListener('input', () => {{
@@ -1861,13 +2598,33 @@ def create_mast_map(
       applyModelLineStyling(index);
     }});
 
-    function showAnnualProfile(routeName, traceIndex, mouseEvent) {{
+        async function showAnnualProfile(routeName, traceIndex, mouseEvent) {{
+            const selection = ++profileSelection;
       const modelName = routeSegmentModelMap[traceIndex] || '';
       const line = modelLinePayload.lines.find(item => item.name === modelName);
-      if (!line || !line.profile) {{ loadHover.style.display = 'none'; return; }}
-      const values = modelLinePayload.profiles[line.profile] || [];
+            const event = mouseEvent?.event || mouseEvent;
+            const x = event?.clientX ?? 100;
+            const y = event?.clientY ?? 100;
+            loadHover.style.left = `${{Math.max(0, Math.min(window.innerWidth - 280, x + 12))}}px`;
+            loadHover.style.top = `${{Math.max(0, Math.min(window.innerHeight - 170, y + 12))}}px`;
+            loadHover.style.display = 'block';
+            loadHover.replaceChildren();
+            const close = document.createElement('button');
+            close.id = 'model-load-close';
+            close.type = 'button';
+            close.textContent = '×';
+            close.setAttribute('aria-label', 'Lastgang schließen');
+            close.addEventListener('click', () => {{ profileSelection++; loadHover.style.display = 'none'; }});
+            const content = document.createElement('div');
+            content.textContent = line?.profile ? 'Lastgang wird geladen …' : 'Kein Lastgang zugeordnet.';
+            loadHover.append(close, content);
+            if (!line || !line.profile) return;
+            let values;
+            try {{ values = await loadProfile(line.profile); }}
+            catch (error) {{ if (selection === profileSelection) content.textContent = error.message; return; }}
+            if (selection !== profileSelection) return;
       const samples = values.filter(value => value !== null && value !== undefined && Number.isFinite(Number(value))).map(value => Number(value));
-      if (!samples.length) {{ loadHover.style.display = 'none'; return; }}
+            if (!samples.length) {{ content.textContent = 'Keine Lastgangwerte vorhanden.'; return; }}
       const width = 260, height = 120, left = 12, top = 20;
       const min = Math.min(...samples), max = Math.max(...samples);
       const span = max - min || 1;
@@ -1878,24 +2635,23 @@ def create_mast_map(
         const y = top + (max - value) / span * (height - top - 8);
         return `${{x.toFixed(1)}},${{y.toFixed(1)}}`;
       }}).join(' ');
-      loadHover.innerHTML = `<div style="font-size:12px;font-weight:600;margin-bottom:4px">${{line.name}} · Jahreslastgang</div>
-        <div style="font-size:10px;color:#bfcac7">${{line.profile}} · Min ${{min.toFixed(1)}} MW · Max ${{max.toFixed(1)}} MW</div>
-        <svg viewBox="0 0 ${{width}} ${{height}}"><polyline points="${{points}}" fill="none" stroke="#5fd0b3" stroke-width="2"/><line x1="${{left}}" y1="${{height-8}}" x2="${{width-left}}" y2="${{height-8}}" stroke="#4a5960"/></svg>`;
-      const event = mouseEvent?.event || mouseEvent;
-      const x = event?.clientX ?? 100;
-      const y = event?.clientY ?? 100;
-      loadHover.style.left = `${{Math.min(window.innerWidth - 300, x + 12)}}px`;
-      loadHover.style.top = `${{Math.min(window.innerHeight - 210, y + 12)}}px`;
-      loadHover.style.display = 'block';
+            const title = document.createElement('div');
+            title.style.cssText = 'font-size:12px;font-weight:600;margin-bottom:4px';
+            title.textContent = line.name + ' · Jahreslastgang';
+            const summary = document.createElement('div');
+            summary.style.cssText = 'font-size:10px;color:#bfcac7';
+            summary.textContent = line.profile + ' · Min ' + min.toFixed(1) + ' MW · Max ' + max.toFixed(1) + ' MW';
+            const chart = document.createElement('div');
+            chart.innerHTML = `<svg viewBox="0 0 ${{width}} ${{height}}"><polyline points="${{points}}" fill="none" stroke="#5fd0b3" stroke-width="2"/><line x1="${{left}}" y1="${{height-8}}" x2="${{width-left}}" y2="${{height-8}}" stroke="#4a5960"/></svg>`;
+            content.replaceChildren(title, summary, chart);
     }}
 
-    graph.on('plotly_hover', eventData => {{
+    graph.on('plotly_click', eventData => {{
       const point = eventData.points?.[0];
       if (!point) return;
       const routeName = Object.keys(routeTraceIndices).find(name => routeTraceIndices[name].includes(point.curveNumber));
       if (routeName) showAnnualProfile(routeName, point.curveNumber, eventData);
     }});
-    graph.on('plotly_unhover', () => {{ loadHover.style.display = 'none'; }});
 
     modelPlay.addEventListener('click', () => {{
       if (modelPlayTimer) {{
@@ -1926,18 +2682,82 @@ def create_mast_map(
 
     mastDamageSelect.addEventListener('change', event => {{
       const column = event.target.value;
-      mastDamageLegend.style.display = column ? 'block' : 'none';
+    mastDamageLegend.style.display = column && panel.querySelector('#show-masts').checked ? 'block' : 'none';
       if (!column) {{
-        Plotly.restyle(graph, {{'marker.color': [['#183d49']]}}, [mastTraceIndex]);
+                Plotly.restyle(graph, {{'marker.color': [['#183d49']], 'marker.opacity': 0.95, 'marker.size': 6}}, [mastTraceIndex]);
         return;
       }}
       const colors = (mastDamageArrays[column] || []).map(damageColor);
-      Plotly.restyle(graph, {{'marker.color': [colors]}}, [mastTraceIndex]);
+    const zoom = Number(graph._fullLayout.map?.zoom ?? 0);
+    Plotly.restyle(graph, {{'marker.color': [colors], 'marker.opacity': 1, 'marker.size': zoom < 9 ? 12 : 9}}, [mastTraceIndex]);
     }});
 
     panel.querySelector('#show-masts').addEventListener('change', event => {{
       Plotly.restyle(graph, {{visible: event.target.checked}}, [mastTraceIndex]);
+            mastDamageLegend.style.display = event.target.checked && mastDamageSelect.value ? 'block' : 'none';
     }});
+
+    const powerSourceId = 'mitnetz-osm-380';
+    const powerLineId = 'mitnetz-osm-380-lines';
+    const powerSubstationId = 'mitnetz-osm-380-substations';
+    const powerVoltageFilter = ['any', ...['voltage', 'voltage_2', 'voltage_3', 'voltage_4']
+        .map(field => ['==', ['get', field], 380])];
+
+    function update380VectorLayer() {{
+        const status = panel.querySelector('#status-380');
+        const map = graph._fullLayout.map?._subplot?.map;
+        if (!map) {{ status.textContent = show380 ? 'Karte nicht verfügbar' : ''; return; }}
+        if (!show380) {{
+            if (map.getLayer(powerLineId)) map.setLayoutProperty(powerLineId, 'visibility', 'none');
+            if (map.getLayer(powerSubstationId)) map.setLayoutProperty(powerSubstationId, 'visibility', 'none');
+            status.textContent = '';
+            return;
+        }}
+        if (!map.getSource(powerSourceId) && !map.isStyleLoaded()) {{
+            map.once('idle', update380VectorLayer);
+            return;
+        }}
+        if (!map.getSource(powerSourceId)) {{
+            status.textContent = '380-kV-Daten werden geladen …';
+            map.addSource(powerSourceId, {{
+                type: 'vector',
+                tiles: ['https://openinframap.org/map/power/{{z}}/{{x}}/{{y}}.pbf'],
+                maxzoom: 17,
+                bounds: [9.7, 49.9, 15.2, 55.0],
+                attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap-Mitwirkende</a> · <a href="https://openinframap.org/copyright">OpenInfraMap</a>'
+            }});
+        }}
+        if (!map.getLayer(powerLineId)) {{
+            map.addLayer({{
+                id: powerLineId, type: 'line', source: powerSourceId, 'source-layer': 'power_line',
+                filter: ['all', powerVoltageFilter, ['!=', ['get', 'disused'], true],
+                    ['!=', ['get', 'construction'], true], ['!=', ['get', 'line'], 'busbar'],
+                    ['!=', ['get', 'line'], 'bay']],
+                paint: {{'line-color': '#6F42C1', 'line-width': 3, 'line-opacity': 1}},
+                layout: {{'line-join': 'round', 'line-cap': 'round'}}
+            }});
+        }}
+        if (!map.getLayer(powerSubstationId)) {{
+            map.addLayer({{
+                id: powerSubstationId, type: 'circle', source: powerSourceId,
+                'source-layer': 'power_substation_point', filter: powerVoltageFilter,
+                paint: {{'circle-radius': 4, 'circle-color': '#6F42C1', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1}}
+            }});
+        }}
+        const visibility = show380 ? 'visible' : 'none';
+        map.setLayoutProperty(powerLineId, 'visibility', visibility);
+        map.setLayoutProperty(powerSubstationId, 'visibility', visibility);
+        status.textContent = show380 ? '380 kV: OpenInfraMap / OpenStreetMap' : '';
+    }}
+    const powerMap = graph._fullLayout.map?._subplot?.map;
+    if (powerMap) {{
+        powerMap.on('style.load', update380VectorLayer);
+        powerMap.on('error', event => {{
+            if (show380 && event.sourceId === powerSourceId) {{
+                panel.querySelector('#status-380').textContent = '380-kV-Kacheln nicht erreichbar';
+            }}
+        }});
+    }}
 
     function is380Feature(feature) {{
       const tags = feature.tags || {{}};
@@ -1959,7 +2779,17 @@ def create_mast_map(
                 status.textContent = '380-kV-Daten: Kartenausschnitt nicht verfügbar';
                 return;
             }}
-            const view = {{south:bounds.getSouth(), west:bounds.getWest(), north:bounds.getNorth(), east:bounds.getEast()}};
+            const view = {{
+                south: Math.max(49.9, bounds.getSouth()), west: Math.max(9.7, bounds.getWest()),
+                north: Math.min(55.0, bounds.getNorth()), east: Math.min(15.2, bounds.getEast())
+            }};
+            if (view.south >= view.north || view.west >= view.east) {{
+                if (request380) request380.abort();
+                request380 = null;
+                await Plotly.restyle(graph, {{visible:false}}, open380TraceIndices);
+                status.textContent = 'Außerhalb des Abfragegebiets Ostdeutschland';
+                return;
+            }}
             if (cached380 && Date.now() - cached380.loadedAt < 300000 &&
                     view.south >= cached380.view.south && view.west >= cached380.view.west &&
                     view.north <= cached380.view.north && view.east <= cached380.view.east) {{
@@ -1973,15 +2803,13 @@ def create_mast_map(
             const request = new AbortController();
             request380 = request;
             status.textContent = '380-kV-Daten werden geladen …';
-            const timeout = setTimeout(() => request.abort(), 25000);
+            const timeout = setTimeout(() => request.abort(), 60000);
       try {{
                 const bbox = `${{view.south}},${{view.west}},${{view.north}},${{view.east}}`;
-                const query = `[out:json][timeout:10];(way[\"power\"=\"line\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}});node[\"power\"=\"substation\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}});way[\"power\"=\"substation\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}}););out geom;`;
+                const query = `[out:json][timeout:45];(way[\"power\"=\"line\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}});node[\"power\"=\"substation\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}});way[\"power\"=\"substation\"][\"voltage\"~\"380000|380 kV|380kV\"](${{bbox}}););out geom;`;
         const endpoints = [
-            'http://194.113.77.200:8080/api/interpreter',
             'https://overpass-api.de/api/interpreter',
-            'https://overpass.kumi.systems/api/interpreter',
-            'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+            'https://overpass.kumi.systems/api/interpreter'
         ];
         let data = null;
         let lastError = null;
@@ -2018,7 +2846,7 @@ def create_mast_map(
           }}
         }});
                 await Plotly.restyle(graph, {{lat:[lineLat,subLat], lon:[lineLon,subLon], text:[[],subText], visible:[true,true]}}, open380TraceIndices);
-                status.textContent = `${{lineLat.filter(value => value === null).length}} Leitungen, ${{subLat.length}} Umspannwerke (OSM)`;
+                status.textContent = `${{lineLat.filter(value => value === null).length}} Leitungen, ${{subLat.length}} Umspannwerke (OSM, Ostdeutschland)`;
                 cached380 = {{view:view, loadedAt:Date.now(), status:status.textContent}};
             }} catch (error) {{
                 if (request === request380 && show380) {{
@@ -2030,14 +2858,17 @@ def create_mast_map(
 
     panel.querySelector('#show-380').addEventListener('change', event => {{
         show380 = event.target.checked;
-        Plotly.restyle(graph, {{visible: show380}}, open380TraceIndices);
-        panel.querySelector('#status-380').textContent = show380 ? '380-kV-Netz (Lokal geladen)' : '';
+        update380VectorLayer();
     }});
     const hiddenLabels = mastNumbers.map(() => '');
     let labelsShown = null;
     function updateMastLabels(eventData = {{}}) {{
         const zoomFromEvent = eventData['map.zoom'];
         const zoom = Number(zoomFromEvent ?? (graph._fullLayout.map && graph._fullLayout.map.zoom) ?? 0);
+        const desiredSize = mastDamageSelect.value ? (zoom < 9 ? 12 : 9) : 6;
+        if (graph.data[mastTraceIndex].marker.size !== desiredSize) {{
+            Plotly.restyle(graph, {{'marker.size': desiredSize}}, [mastTraceIndex]);
+        }}
         const showLabels = zoom >= 10;
         if (showLabels === labelsShown) return;
         labelsShown = showLabels;
@@ -2086,7 +2917,11 @@ def create_mast_map(
         "line_segments": line_count,
         "system_segments": len(system_matches),
         "output_path": output_path,
+        "preview_path": preview_path,
         "phase_assignment_report": report_path,
+        "system_assignment_report": system_report_path if preview_path else None,
+        "conductor_assignment_report": conductor_report_path,
+        "route_gap_report": gap_report_path,
         "phase_assignment_counts": assignment_counts,
         "mapped_route_traces": sum(1 for value in route_segment_model_map.values() if value),
         "unmapped_route_traces": sum(1 for value in route_segment_model_map.values() if not value),

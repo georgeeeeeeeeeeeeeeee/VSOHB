@@ -4,6 +4,26 @@
     {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897070#11092#240#D0_S_HSST", "94247204#376665#240#D0_S_HSST"], "source": "Nutzerbestaetigung: Mast 15c - 17"},
     {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897071#853481#240#D0_S_HSST", "81897073#258081#240#D0_S_HSST"], "source": "Nutzerbestaetigung: Mast 15a - 15b"},
     {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["81897073#258081#240#D0_S_HSST", "84836743#893876#240#D0_S_HSPO"], "source": "Nutzerbestaetigung: Mast 15b - CotHa I"},
-    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["84836743#893876#240#D0_S_HSPO", "84836695#446613#240#D0_S_HSPO"], "source": "Nutzerbestaetigung: CotHa I - CotHa II"}
+    {"stammleitung": "Ndf - CotH - CotO", "trasse": "Neuendorf - Cottbus/Ost", "object_ids": ["84836743#893876#240#D0_S_HSPO", "84836695#446613#240#D0_S_HSPO"], "source": "Nutzerbestaetigung: CotHa I - CotHa II"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745518#970964#240#D0_S_HSST", "79745719#880554#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 68 - 69"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745719#880554#240#D0_S_HSST", "79745826#19454#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 69 - 70"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745826#19454#240#D0_S_HSST", "79745830#925111#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 70 - 70A"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745830#925111#240#D0_S_HSST", "79745832#232593#240#D0_S_HSST"], "source": "Mastfolge und Geometrie, ungeprueft: 70A - 70B"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745832#232593#240#D0_S_HSST", "79745874#226405#240#D0_S_HSST"], "source": "Mastfolge und Geometrie, ungeprueft: 70B - 70C"},
+    {"stammleitung": "Ndf - HbkS - HbkN - Dw - Gu", "trasse": "Neuendorf - Guben", "object_ids": ["79745874#226405#240#D0_S_HSST", "76658489#681707#240#D0_S_HSST"], "source": "Mastfolge und Geometrie, ungeprueft: 70C - 71"},
+    {"stammleitung": "Grs - Rog - RogN - RogM - Gsd - Fo - Kat - Ndf", "trasse": "Doppelstich Forst", "object_ids": ["76658305#1027565#240#D0_S_HSST", "76658306#947319#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1aF - 1F"},
+    {"stammleitung": "Gu - OssN - Kob - EhsP", "trasse": "Guben - Eisenhüttenstadt/Stadt", "object_ids": ["76658468#484919#240#D0_S_HSST", "76658501#263241#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 13G - 154"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["75568457#192535#240#D0_S_HSPO", "75569204#685593#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: Portal A - 1A"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["75569204#685593#240#D0_S_HSST", "90755005#652313#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1A - 1B"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["90755005#652313#240#D0_S_HSST", "90755006#75472#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1B - 1C"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["90755006#75472#240#D0_S_HSST", "90755007#530026#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1C - 1D"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["90755007#530026#240#D0_S_HSST", "90755008#447460#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1D - 1E"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["90755008#447460#240#D0_S_HSST", "90755009#940941#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1E - 1F"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["90755009#940941#240#D0_S_HSST", "76657605#976982#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 1F - 2"},
+    {"stammleitung": "Grs - DöbS - DöbO - Döb", "trasse": "Graustein - Döbern", "object_ids": ["76657605#976982#240#D0_S_HSST", "76657576#709211#240#D0_S_HSST"], "source": "Nutzerangabe und Geometrie: 2 - 3"}
+  ],
+  "source_mast_edges": [
+    {"stammleitung": "Grs - Rog - RogN - RogM - Gsd - Fo - Kat - Ndf", "trasse": "Graustein - Neuendorf", "anchor_id": "76657889#88879#240#D0_S_HSST", "source_mast": {"nummer": "87n", "x": 462527.92, "y": 5731666.93}, "source": "Nutzerangabe und Geometrie: 87 - 87n"},
+    {"stammleitung": "Grs - Rog - RogN - RogM - Gsd - Fo - Kat - Ndf", "trasse": "Doppelstich Forst", "anchor_id": "76658361#461233#240#D0_S_HSST", "source_mast": {"nummer": "87n", "x": 462527.92, "y": 5731666.93}, "source": "Nutzerangabe und Geometrie: 87n - 88"}
   ]
 }

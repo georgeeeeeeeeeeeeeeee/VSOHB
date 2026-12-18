@@ -1,5 +1,6 @@
 """Build a reusable LF-plan catalog; run with `python -m apps.gpprofil.phase_plan_catalog`."""
 
+import argparse
 import csv
 from datetime import datetime
 import itertools
@@ -87,6 +88,146 @@ def _extract_text_records(plan: dict) -> list[dict]:
             "handle": item.get("handle", ""),
         })
     return records
+
+
+def _repair_conductor_encoding(text: str) -> str:
+    if not any(marker in text for marker in ("\u00c2", "\u00c3")):
+        return text
+    try:
+        return text.encode("latin1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
+def _extract_conductor_rows(text_records: list[dict], max_horizontal_gap: float = 60.0, row_tolerance: float = 0.75) -> list[dict]:
+    unique = {}
+    for item in text_records:
+        point = item.get("point_cad")
+        key = (item["text"], tuple(point[:2]) if point else None)
+        if key not in unique:
+            unique[key] = {**item, "handles": []}
+        handle = item.get("handle", "")
+        if handle and handle not in unique[key]["handles"]:
+            unique[key]["handles"].append(handle)
+    text_records = list(unique.values())
+    rows = []
+    for label in text_records:
+        if not re.fullmatch(r"LS\s*:?", label["text"].strip(), re.IGNORECASE) or not label.get("point_cad"):
+            continue
+        label_x, label_y = label["point_cad"][:2]
+        candidates = [
+            item for item in text_records
+            if item.get("point_cad") and item is not label
+            and 0 < item["point_cad"][0] - label_x <= max_horizontal_gap
+            and abs(item["point_cad"][1] - label_y) <= row_tolerance
+            and re.search(r"\d", item["text"])
+            and re.search(r"(?:al\s*/?\s*st|accc|almelec|acsr|\btal\b|\bstalum\b|\bna2yhca?y\b|\bal(?:\d+[a-z]?)?\b|\bhacin\d+[a-z]*\b)", item["text"], re.IGNORECASE)
+        ]
+        mast_ranges = []
+        for item in text_records:
+            if not item.get("point_cad") or not 0 < label_x - item["point_cad"][0] <= max_horizontal_gap:
+                continue
+            if abs(item["point_cad"][1] - label_y) > 2.5:
+                continue
+            match = re.fullmatch(r"\s*(\d+[a-z]*|portal(?:\s+[a-z]+)?)\s*[-–]\s*(\d+[a-z]*|portal(?:\s+[a-z]+)?)\s*", item["text"], re.IGNORECASE)
+            if match:
+                mast_ranges.append({"start": match.group(1), "end": match.group(2), "text": item["text"],
+                                    "handle": item.get("handle", ""), "handles": item["handles"], "point_cad": item["point_cad"]})
+        rows.append({
+            "label_handle": label.get("handle", ""),
+            "label_handles": label["handles"],
+            "label_point_cad": label["point_cad"],
+            "candidates": [{"text": _repair_conductor_encoding(item["text"]), "raw_text": item["text"], "handle": item.get("handle", ""), "handles": item["handles"], "point_cad": item["point_cad"]} for item in candidates],
+            "mast_ranges": mast_ranges,
+            "status": "eindeutige_zeile_ungeprueft" if len(candidates) == 1 else "mehrdeutig" if candidates else "kein_seiltext",
+        })
+    return rows
+
+
+def _conductor_review_rows(catalog: dict, maintenance_records: list[dict]) -> list[dict]:
+    rows = []
+    mast_lookup = {}
+    for record in maintenance_records:
+        key = ((record.get("Stammleitung") or "").strip(), (record.get("Trasse") or "").strip(),
+               (record.get("Mastnummer") or "").strip().casefold())
+        mast_lookup.setdefault(key, []).append(record)
+    def endpoint_records(route_key, number):
+        direct = mast_lookup.get((*route_key, number), [])
+        if direct or number != "portal":
+            return direct
+        return [record for (line, route, mast), records in mast_lookup.items()
+                if (line, route) == route_key and re.search(r"\bportal\b", mast)
+                for record in records]
+    for plan in catalog.get("plans", []):
+        plan_bls = sorted({
+            number
+            for item in plan.get("texts", [])
+            for match in re.finditer(r"\bBL\s*(?:(?:-\s*)?Nr\.?\s*|[.:\-]\s*)?(\d{3,5}(?:\s*[,/;]\s*\d{3,5})*)\b", item.get("text", ""), re.IGNORECASE)
+            for number in re.findall(r"\d{3,5}", match.group(1))
+        })
+        for item in _extract_conductor_rows(plan.get("texts", [])):
+            candidates = item["candidates"]
+            ranges = item["mast_ranges"]
+            matched_routes = []
+            partial_route = None
+            if len(ranges) == 1:
+                start = ranges[0]["start"].strip().casefold()
+                end = ranges[0]["end"].strip().casefold()
+                for route in plan.get("routes", []):
+                    route_key = (route.get("stammleitung", ""), route.get("trasse", ""))
+                    first, last = endpoint_records(route_key, start), endpoint_records(route_key, end)
+                    if len(first) != 1 or len(last) != 1:
+                        if len(plan.get("routes", [])) == 1 and len(first) <= 1 and len(last) <= 1 and start.isdecimal() and end.isdecimal():
+                            partial_route = {"trasse": route["trasse"], "stammleitung": route["stammleitung"], "bl": ""}
+                        continue
+                    first_bl = (first[0].get("Bauleitnummer (**)") or "").strip()
+                    last_bl = (last[0].get("Bauleitnummer (**)") or "").strip()
+                    if plan_bls and first_bl and last_bl and first_bl != last_bl:
+                        continue
+                    verified_bl = first_bl if first_bl and first_bl == last_bl and first_bl in plan_bls else ""
+                    matched_routes.append({"trasse": route["trasse"], "stammleitung": route["stammleitung"], "bl": verified_bl})
+            partial = not matched_routes and partial_route is not None
+            if partial:
+                matched_routes = [partial_route]
+            status = "mehrdeutiger_seiltext" if len(candidates) > 1 else "kein_seiltext" if not candidates else "mastbereich_nicht_eindeutig" if len(ranges) != 1 else "BL_und_trasse_nicht_eindeutig" if len(matched_routes) != 1 else "kandidat_plan_mastbereich_ungeprueft" if partial else "kandidat_ungeprueft" if matched_routes[0]["bl"] else "kandidat_ohne_BL_ungeprueft"
+            rows.append({
+                "Quelle_DWG": plan.get("source_dwg", ""),
+                "Quelle_DXF": plan.get("dxf_path", ""),
+                "BL_im_Plan": ", ".join(plan_bls),
+                "BL_Kandidat": matched_routes[0]["bl"] if len(matched_routes) == 1 else "",
+                "Trasse_Kandidat": matched_routes[0]["trasse"] if len(matched_routes) == 1 else "",
+                "Stammleitung_Kandidat": matched_routes[0]["stammleitung"] if len(matched_routes) == 1 else "",
+                "Mast_von": ranges[0]["start"] if len(ranges) == 1 else "",
+                "Mast_bis": ranges[0]["end"] if len(ranges) == 1 else "",
+                "Mastbereich_Text": ranges[0]["text"] if len(ranges) == 1 else "; ".join(value["text"] for value in ranges),
+                "Leiterseil_Text": candidates[0]["text"] if len(candidates) == 1 else "; ".join(value["text"] for value in candidates),
+                "Leiterseil_Rohtext": candidates[0]["raw_text"] if len(candidates) == 1 else "; ".join(value["raw_text"] for value in candidates),
+                "LS_Handle": ", ".join(item["label_handles"]),
+                "Seil_Handle": ", ".join(candidates[0]["handles"]) if len(candidates) == 1 else "",
+                "Mastbereich_Handle": ", ".join(ranges[0]["handles"]) if len(ranges) == 1 else "",
+                "LS_Koordinate_CAD": json.dumps(item["label_point_cad"]),
+                "Status": status,
+            })
+    return rows
+
+
+def _read_missing_conductor_texts(catalog: dict, dxf_dir: Path) -> list[str]:
+    errors = []
+    for plan in catalog.get("plans", []):
+        if plan.get("texts") or not plan.get("source_dwg"):
+            continue
+        path = Path(dxf_dir) / (Path(plan["source_dwg"]).stem + ".dxf")
+        if not path.is_file():
+            continue
+        try:
+            plan["texts"] = _extract_text_records(read_phase_plan(path))
+            try:
+                plan["dxf_path"] = str(path.resolve().relative_to(PROJECT_DIR)).replace("\\", "/")
+            except ValueError:
+                plan["dxf_path"] = str(path.resolve())
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+            errors.append(f"{path.name}: {error}")
+    return errors
 
 
 def _extract_mast_labels(text_records: list[dict]) -> list[dict]:
@@ -724,6 +865,36 @@ def build_catalog(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="LF-Plan-Katalog oder Beseilungs-Prüfbericht erstellen")
+    parser.add_argument("--beseilung-katalog", type=Path, help="Vorhandenen LF-Plan-Katalog für Beseilungsprüfung verwenden")
+    parser.add_argument("--beseilung-ausgabe", type=Path, help="Neue CSV-Datei für ungeprüfte Beseilungskandidaten")
+    parser.add_argument("--instandhaltung", type=Path, default=DEFAULT_MAINTENANCE_CSV, help="CSV mit Mast- und Bauleitnummern")
+    args = parser.parse_args()
+    if bool(args.beseilung_katalog) != bool(args.beseilung_ausgabe):
+        parser.error("--beseilung-katalog und --beseilung-ausgabe müssen gemeinsam angegeben werden.")
+    if args.beseilung_katalog:
+        catalog = json.loads(args.beseilung_katalog.read_text(encoding="utf-8"))
+        errors = _read_missing_conductor_texts(catalog, DEFAULT_DXF_DIR)
+        with args.instandhaltung.open(encoding="latin1", newline="") as source:
+            rows = _conductor_review_rows(catalog, list(csv.DictReader(source, delimiter=";")))
+        fields = ["Quelle_DWG", "Quelle_DXF", "BL_im_Plan", "BL_Kandidat", "Trasse_Kandidat", "Stammleitung_Kandidat",
+                  "Mast_von", "Mast_bis", "Mastbereich_Text", "Leiterseil_Text", "Leiterseil_Rohtext", "LS_Handle", "Seil_Handle",
+                  "Mastbereich_Handle", "LS_Koordinate_CAD", "Status"]
+        args.beseilung_ausgabe.parent.mkdir(parents=True, exist_ok=True)
+        with args.beseilung_ausgabe.open("x", encoding="utf-8-sig", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=fields, delimiter=";")
+            writer.writeheader()
+            writer.writerows(rows)
+        counts = {}
+        for row in rows:
+            counts[row["Status"]] = counts.get(row["Status"], 0) + 1
+        print(f"Beseilungszeilen: {len(rows)}")
+        print("Status:", ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
+        print("Pläne ohne DXF:", sum(not plan.get("dxf_path") for plan in catalog.get("plans", [])))
+        for error in errors:
+            print("DXF-Lesefehler:", error)
+        print("Prüfbericht:", args.beseilung_ausgabe)
+        return 0
     catalog = build_catalog()
     status_counts = {}
     for plan in catalog["plans"]:

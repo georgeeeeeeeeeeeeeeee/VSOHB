@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from config import *
 from apps.gpprofil.source_data import load_source_workbook
-from apps.gpprofil.map_2d import create_mast_map
+from apps.gpprofil.map_launcher import launch_map
 from geometry.directions import traverse_direction, norm
 from plots.plot_2d_xy import plot_2d_xy
 from plots.plot_profile_xz import plot_profile_xz
@@ -89,6 +89,7 @@ schaden_spalte = None
 leitungssysteme_spalte = None
 ani = None 
 source_workbooks = {}
+loaded_file_paths = {}
 data_files_tree = None
 data_load_status = None
 autoload_complete = False
@@ -96,6 +97,7 @@ mitnetz_requested = False
 
 
 def register_loaded_file(name, path, records, details=""):
+    loaded_file_paths[name] = str(path)
     if data_files_tree is None or not data_files_tree.winfo_exists():
         return
 
@@ -477,10 +479,7 @@ def show_program(program_key):
         home_view.pack_forget()
         notebook.pack_forget()
         program_nav.pack(side="right", padx=24)
-        if "Masten" in source_workbooks:
-            root.after(0, open_mitnetz_map)
-        else:
-            data_load_status.config(text="Mastkoordinaten werden eingelesen; die Karte öffnet danach")
+        root.after(0, open_mitnetz_map)
         return
 
     program = program_pages[program_key]
@@ -499,35 +498,10 @@ def open_mitnetz_map():
     if not mitnetz_requested:
         return
 
-    masts = source_workbooks.get("Masten")
-    if masts is None:
-        if autoload_complete:
-            mitnetz_requested = False
-            messagebox.showwarning(
-                "MitNetz",
-                "Die Maststammdaten konnten nicht eingelesen werden.",
-            )
-            show_home()
-        return
-
     try:
-        result = create_mast_map(
-            masts,
-            GPROFIL_OUTPUT_DIR / "HTML" / "MitNetz_Mastkarte.html",
-            maintenance=df_schaden,
-            knots380=df_knoten380,
-            lines380=df_verbindungen380,
-            systems=source_workbooks.get("Leitungssysteme"),
-            phase_catalog_path=GPROFIL_OUTPUT_DIR / "LFPlan_Katalog_20261209.json",
-            model_connections=df_verbindungen,
-            model_knots=df_knoten,
-            model_load_profiles=df_lastgaenge,
-            pronet_lines=df_leitungen_pronet,
-        )
+        launch_map(Path(BASE_DIR), loaded_file_paths)
         mitnetz_requested = False
-        data_load_status.config(
-            text=f"Karte geöffnet: {result['displayed']:,} Masten".replace(",", ".")
-        )
+        data_load_status.config(text="MitNetz-Karte wird im separaten Prozess geöffnet")
     except Exception as error:
         mitnetz_requested = False
         messagebox.showerror("MitNetz", f"Die Karte konnte nicht geöffnet werden:\n{error}")

@@ -55,6 +55,7 @@ SOURCE_COLUMNS = {
         "Bezeichnung (EAM)",
         "Objekt-ID im Quellsystem (EAM)",
         "Objekt-ID im Quellsystem Fortführung (EAM)",
+        "Nummer (*)",
         "Schlüsselwert (**) Mastart",
         "Schlüsselwert (**) Masttyp",
         "gemessene Höhe [m]",
