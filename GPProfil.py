@@ -17,6 +17,7 @@ from pathlib import Path
 from config import *
 from apps.gpprofil.source_data import load_source_workbook
 from apps.gpprofil.map_launcher import launch_map
+from apps.gpprofil.dauerstrom_launcher import launch_dauerstrom
 from geometry.directions import traverse_direction, norm
 from plots.plot_2d_xy import plot_2d_xy
 from plots.plot_profile_xz import plot_profile_xz
@@ -482,6 +483,11 @@ def show_program(program_key):
         root.after(0, open_mitnetz_map)
         return
 
+    if program_key == "Dauerstrombelastbarkeit":
+        launch_dauerstrom()
+        data_load_status.config(text="Dauerstrombelastbarkeit wurde im Browser geöffnet")
+        return
+
     program = program_pages[program_key]
     for page in app_pages:
         notebook.tab(page, state="hidden")
@@ -549,6 +555,7 @@ for page in app_pages:
 
 program_cards = [
     ("MitNetz", "Netzkarte öffnen\nZeitstrahl und Lastgänge", "#1c554d"),
+    ("Dauerstrombelastbarkeit", "Thermische Bemessung\nFreileitungsseile", "#6d5a2f"),
     ("Kabelthermik", "Kabelberechnung\nFEM-Simulation", "#254d67"),
     ("Wärmesimulation", "Wärmepumpen, Speicher\nund thermische Systeme", "#665132"),
     ("Abspannung", "Mast- und Seilberechnung\nmechanische Auslegung", "#4b435f"),
