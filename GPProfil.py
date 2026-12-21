@@ -512,7 +512,7 @@ def show_program(program_key):
 
     standalone_apps = {
         "Kabelthermik": ("dist/Kabelthermik.exe", "apps/thermik/Kabelthermik.py"),
-        "Wärmesimulation": ("..\\Warmesimulation\\dist\\Warmesimulation.exe", "..\\Warmesimulation\\apps\\simulation\\Simulation.py"),
+        "Wärmesimulation": ("..\\Warmesimulation\\dist\\COPernikus8760.exe", "..\\Warmesimulation\\apps\\simulation\\Simulation.py"),
         "Abspannung": ("apps/abspannung/Abspannung.exe", "apps/abspannung/Abspannung.py"),
     }
     if program_key in standalone_apps:
