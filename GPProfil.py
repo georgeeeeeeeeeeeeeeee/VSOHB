@@ -13,6 +13,8 @@ from datetime import datetime
 from matplotlib.animation import FuncAnimation
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from config import *
 from apps.gpprofil.source_data import load_source_workbook
@@ -43,7 +45,7 @@ from plots.plot_ebenenmodell_netzparameter import plot_ebenenmodell_netzparamete
 from plots.plot_lastgaenge import plot_lastgaenge
 from apps.thermik.Kabelthermik import create_thermische_kabelberechnung
 from apps.abspannung.Abspannung import create_abspannung
-from apps.simulation.Simulation import create_simulation
+from apps.gpprofil.kabeldimensionierung import create_kabeldimensionierung_tab
 
 plt.style.use("dark_background")
 
@@ -423,7 +425,7 @@ tk.Label(
 program_grid = tk.Frame(home_view, bg=BG)
 program_grid.grid(row=1, column=0, sticky="nsew", padx=(0, 26))
 program_grid.grid_columnconfigure((0, 1), weight=1, uniform="program")
-program_grid.grid_rowconfigure((0, 1), weight=1, uniform="program")
+program_grid.grid_rowconfigure((0, 1, 2), weight=1, uniform="program")
 
 files_panel = tk.Frame(home_view, bg="#20272c", padx=18, pady=16)
 files_panel.grid(row=0, column=1, rowspan=2, sticky="nsew")
@@ -488,6 +490,68 @@ def show_program(program_key):
         data_load_status.config(text="Dauerstrombelastbarkeit wurde im Browser geöffnet")
         return
 
+    if program_key == "Wärmesimulation":
+        splash = tk.Toplevel(root)
+        splash.title("Wärme, bitte!")
+        splash.overrideredirect(True)
+        splash.configure(bg="#fffaf0")
+        splash.update_idletasks()
+        splash_width, splash_height = 800, 420
+        screen_width = splash.winfo_screenwidth()
+        screen_height = splash.winfo_screenheight()
+        splash.geometry(f"{splash_width}x{splash_height}+{(screen_width-splash_width)//2}+{(screen_height-splash_height)//2}")
+        splash_image_path = Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "waerme_bitte.png"
+        if splash_image_path.is_file():
+            with Image.open(splash_image_path) as splash_image:
+                splash_photo = ImageTk.PhotoImage(splash_image.convert("RGBA"))
+            tk.Label(splash, image=splash_photo, borderwidth=0).pack(fill="both", expand=True)
+            splash.image = splash_photo
+        else:
+            tk.Label(splash, text="Wärme, bitte!\nWärmepumpe, Speicher & Systemchef", font=("Segoe UI", 24, "bold"), bg="#fffaf0", fg="#18333a", pady=150).pack(fill="both", expand=True)
+        splash.grab_set()
+
+    standalone_apps = {
+        "Kabelthermik": ("dist/Kabelthermik.exe", "apps/thermik/Kabelthermik.py"),
+        "Wärmesimulation": ("..\\Warmesimulation\\dist\\Warmesimulation.exe", "..\\Warmesimulation\\apps\\simulation\\Simulation.py"),
+        "Abspannung": ("apps/abspannung/Abspannung.exe", "apps/abspannung/Abspannung.py"),
+    }
+    if program_key in standalone_apps:
+        executable_path, script_path = (
+            Path(BASE_DIR) / relative_path
+            for relative_path in standalone_apps[program_key]
+        )
+        if executable_path.is_file():
+            launch_target = lambda: subprocess.Popen([str(executable_path)], cwd=str(executable_path.parent))
+        elif script_path.is_file():
+            launch_target = lambda: subprocess.Popen([sys.executable, str(script_path)], cwd=str(script_path.parent))
+        else:
+            messagebox.showerror(
+                program_key,
+                f"Kein eigenständiger Startpunkt gefunden:\n{executable_path}\n{script_path}",
+            )
+            return
+        if program_key == "Wärmesimulation":
+            splash.after(2200, lambda: (launch_target(), splash.destroy()))
+        else:
+            launch_target()
+        data_load_status.config(text=f"Wärme, bitte! wurde separat gestartet")
+        return
+
+    if program_key == "Kabeldimensionierung":
+        exe_candidates = [
+            Path(BASE_DIR) / "apps" / "gpprofil" / "output" / "Kabeldimensionierung.exe",
+            Path(r"C:\Users\H109236\OneDrive - E.ON\VS-O-H-B - General\Alle\Püschel\05_Tools\Kabeldimensionierung\Kabeldimensionierung.exe"),
+        ]
+        executable = next((path for path in exe_candidates if path.exists()), None)
+        if executable:
+            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            data_load_status.config(text="Kabeldimensionierung wurde als separate Anwendung geöffnet")
+        else:
+            launcher = Path(BASE_DIR) / "apps" / "gpprofil" / "standalone" / "kabeldimensionierung_app.py"
+            subprocess.Popen([sys.executable, str(launcher)], cwd=str(launcher.parent))
+            data_load_status.config(text="Kabeldimensionierung wird als separater Prozess gestartet")
+        return
+
     program = program_pages[program_key]
     for page in app_pages:
         notebook.tab(page, state="hidden")
@@ -539,16 +603,16 @@ notebook.add(tab_abspannung, text="Abspannung")
 
 create_abspannung(tab_abspannung)
 
-tab_simulation = ttk.Frame(notebook)
-notebook.add(tab_simulation, text="Wärmesimulation")
+tab_kabeldimensionierung = ttk.Frame(notebook)
+notebook.add(tab_kabeldimensionierung, text="Kabeldimensionierung")
 
-create_simulation(tab_simulation)
+create_kabeldimensionierung_tab(tab_kabeldimensionierung)
 
-app_pages = [tab_thermik, tab_simulation, tab_abspannung]
+app_pages = [tab_thermik, tab_abspannung, tab_kabeldimensionierung]
 program_pages = {
     "Kabelthermik": {"pages": [tab_thermik], "selected": tab_thermik},
-    "Wärmesimulation": {"pages": [tab_simulation], "selected": tab_simulation},
     "Abspannung": {"pages": [tab_abspannung], "selected": tab_abspannung},
+    "Kabeldimensionierung": {"pages": [tab_kabeldimensionierung], "selected": tab_kabeldimensionierung},
 }
 for page in app_pages:
     notebook.tab(page, state="hidden")
@@ -557,24 +621,42 @@ program_cards = [
     ("MitNetz", "Netzkarte öffnen\nZeitstrahl und Lastgänge", "#1c554d"),
     ("Dauerstrombelastbarkeit", "Thermische Bemessung\nFreileitungsseile", "#6d5a2f"),
     ("Kabelthermik", "Kabelberechnung\nFEM-Simulation", "#254d67"),
-    ("Wärmesimulation", "Wärmepumpen, Speicher\nund thermische Systeme", "#665132"),
+    ("Wärmesimulation", "Wärme, bitte!\nWärmepumpe, Speicher & Systemchef", "#665132"),
     ("Abspannung", "Mast- und Seilberechnung\nmechanische Auslegung", "#4b435f"),
+    ("Kabeldimensionierung", "IEC 60287\nDauerstrom und Minderungsfaktoren", "#2f6861"),
 ]
+program_images = {}
+program_image_paths = {
+    "MitNetz": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image",
+    "Wärmesimulation": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "waerme_bitte.png",
+    "Kabelthermik": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image 2",
+    "Dauerstrombelastbarkeit": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image 3",
+}
+for program_name, image_path in program_image_paths.items():
+    if image_path.is_file():
+        with Image.open(image_path) as image:
+            thumbnail = image.convert("RGB")
+            thumbnail.thumbnail((200, 78), Image.Resampling.LANCZOS)
+            program_images[program_name] = ImageTk.PhotoImage(thumbnail)
+
 for index, (name, description, color) in enumerate(program_cards):
     row, column = divmod(index, 2)
+    card_color = "#454b4e" if name == "Wärmesimulation" else color
     tk.Button(
         program_grid,
         text=f"{name}\n{description}",
         command=lambda program=name: show_program(program),
-        bg=color,
+        image=program_images.get(name),
+        compound="top",
+        bg=card_color,
         fg="#f3f7f6",
-        activebackground="#367c70",
+        activebackground="#535a5d" if name == "Wärmesimulation" else "#367c70",
         activeforeground="white",
         relief="flat",
-        anchor="w",
-        justify="left",
-        padx=22,
-        pady=20,
+        anchor="center",
+        justify="center",
+        padx=12,
+        pady=8,
         font=("Segoe UI", 12, "bold"),
         cursor="hand2",
     ).grid(row=row, column=column, sticky="nsew", padx=7, pady=7)
