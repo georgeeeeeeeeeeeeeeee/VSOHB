@@ -492,22 +492,22 @@ def show_program(program_key):
 
     if program_key == "Wärmesimulation":
         splash = tk.Toplevel(root)
-        splash.title("Wärme, bitte!")
+        splash.title("COPernikus 8760")
         splash.overrideredirect(True)
         splash.configure(bg="#fffaf0")
         splash.update_idletasks()
-        splash_width, splash_height = 800, 420
+        splash_width, splash_height = 1000, 620
         screen_width = splash.winfo_screenwidth()
         screen_height = splash.winfo_screenheight()
         splash.geometry(f"{splash_width}x{splash_height}+{(screen_width-splash_width)//2}+{(screen_height-splash_height)//2}")
-        splash_image_path = Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "waerme_bitte.png"
+        splash_image_path = Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "copernikus_8760.png"
         if splash_image_path.is_file():
             with Image.open(splash_image_path) as splash_image:
                 splash_photo = ImageTk.PhotoImage(splash_image.convert("RGBA"))
             tk.Label(splash, image=splash_photo, borderwidth=0).pack(fill="both", expand=True)
             splash.image = splash_photo
         else:
-            tk.Label(splash, text="Wärme, bitte!\nWärmepumpe, Speicher & Systemchef", font=("Segoe UI", 24, "bold"), bg="#fffaf0", fg="#18333a", pady=150).pack(fill="both", expand=True)
+            tk.Label(splash, text="COPernikus 8760\nIn medio vero omnium residet Sol", font=("Segoe UI", 24, "bold"), bg="#050a16", fg="#eff7f8", pady=150).pack(fill="both", expand=True)
         splash.grab_set()
 
     standalone_apps = {
@@ -534,7 +534,7 @@ def show_program(program_key):
             splash.after(2200, lambda: (launch_target(), splash.destroy()))
         else:
             launch_target()
-        data_load_status.config(text=f"Wärme, bitte! wurde separat gestartet")
+        data_load_status.config(text="COPernikus 8760 wurde separat gestartet")
         return
 
     if program_key == "Kabeldimensionierung":
@@ -621,14 +621,14 @@ program_cards = [
     ("MitNetz", "Netzkarte öffnen\nZeitstrahl und Lastgänge", "#1c554d"),
     ("Dauerstrombelastbarkeit", "Thermische Bemessung\nFreileitungsseile", "#6d5a2f"),
     ("Kabelthermik", "Kabelberechnung\nFEM-Simulation", "#254d67"),
-    ("Wärmesimulation", "Wärme, bitte!\nWärmepumpe, Speicher & Systemchef", "#665132"),
+    ("COPernikus 8760", "In medio vero omnium residet Sol", "#665132"),
     ("Abspannung", "Mast- und Seilberechnung\nmechanische Auslegung", "#4b435f"),
     ("Kabeldimensionierung", "IEC 60287\nDauerstrom und Minderungsfaktoren", "#2f6861"),
 ]
 program_images = {}
 program_image_paths = {
     "MitNetz": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image",
-    "Wärmesimulation": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "waerme_bitte.png",
+    "COPernikus 8760": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "copernikus_8760.png",
     "Kabelthermik": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image 2",
     "Dauerstrombelastbarkeit": Path(BASE_DIR) / "apps" / "gpprofil" / "assets" / "Pasted Image 3",
 }
@@ -641,16 +641,16 @@ for program_name, image_path in program_image_paths.items():
 
 for index, (name, description, color) in enumerate(program_cards):
     row, column = divmod(index, 2)
-    card_color = "#454b4e" if name == "Wärmesimulation" else color
+    card_color = "#454b4e" if name == "COPernikus 8760" else color
     tk.Button(
         program_grid,
         text=f"{name}\n{description}",
-        command=lambda program=name: show_program(program),
+        command=lambda program=("Wärmesimulation" if name == "COPernikus 8760" else name): show_program(program),
         image=program_images.get(name),
         compound="top",
         bg=card_color,
         fg="#f3f7f6",
-        activebackground="#535a5d" if name == "Wärmesimulation" else "#367c70",
+        activebackground="#535a5d" if name == "COPernikus 8760" else "#367c70",
         activeforeground="white",
         relief="flat",
         anchor="center",
